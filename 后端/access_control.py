@@ -123,6 +123,20 @@ def _is_public(path):
     return False
 
 
+def _distributed_bypass(path):
+    """分布式 POC 高频入口：保留登录校验，跳过 IP 判定、限流与逐请求审计。
+
+    仅用于 config.json 的 distributed.bypass_access_control=true 时；生产环境
+    必须关闭，并改用网关级限流 + 异步审计。
+    """
+    if not path.startswith("/api/v2/orders/async"):
+        return False
+    val = app_config.get("distributed.bypass_access_control", False)
+    if isinstance(val, str):
+        return val.strip().lower() not in ("false", "0", "no", "off", "")
+    return bool(val)
+
+
 def allowed_roles(path):
     if any(path == p or path.startswith(p.rstrip("/") + "/") for p in ANY_ROLE_API):
         return {"customer", "merchant", "admin"}
@@ -428,29 +442,33 @@ def before():
     if not is_enabled():
         return None
 
-    # IP 风险判定：白名单放行；高风险拦截，中风险叠加则要求验证
-    ip = client_ip()
-    try:
-        decision = ip_guard_evaluate(
-            ip, identity=identity, path=path, method=request.method,
-            user_id_hint=(request.args.get("user_id") or "").strip(),
-            headers=request.headers,
-        )
-    except Exception as exc:
-        print(f"[ip_guard] 判定异常，按放行处理：{exc}")
-        decision = None
-    g.ip_risk = decision.note() if decision else ""
-    if decision and decision.action != "allow":
-        blocked = decision.action == "block"
-        resp = jsonify({
-            "ok": False,
-            "code": "IP_BLOCKED" if blocked else "IP_CHALLENGE",
-            "error": ("来源 IP 异常，操作已被拒绝" if blocked
-                      else "来源 IP 异常，请先完成验证"),
-            "risk": decision.reasons,
-        })
-        resp.status_code = 403 if blocked else 429
-        return resp
+    bypass = _distributed_bypass(path)
+    if bypass:
+        g.ip_risk = "DISTRIBUTED_BYPASS"
+    else:
+        # IP 风险判定：白名单放行；高风险拦截，中风险叠加则要求验证
+        ip = client_ip()
+        try:
+            decision = ip_guard_evaluate(
+                ip, identity=identity, path=path, method=request.method,
+                user_id_hint=(request.args.get("user_id") or "").strip(),
+                headers=request.headers,
+            )
+        except Exception as exc:
+            print(f"[ip_guard] 判定异常，按放行处理：{exc}")
+            decision = None
+        g.ip_risk = decision.note() if decision else ""
+        if decision and decision.action != "allow":
+            blocked = decision.action == "block"
+            resp = jsonify({
+                "ok": False,
+                "code": "IP_BLOCKED" if blocked else "IP_CHALLENGE",
+                "error": ("来源 IP 异常，操作已被拒绝" if blocked
+                          else "来源 IP 异常，请先完成验证"),
+                "risk": decision.reasons,
+            })
+            resp.status_code = 403 if blocked else 429
+            return resp
 
     public = _is_public(path)
     if not public and identity is None:
@@ -473,13 +491,14 @@ def before():
             resp.status_code = 403
             return resp
 
-    ok, msg, wait = check_limits(identity, path)
-    if not ok:
-        resp = jsonify({"ok": False, "code": "RATE_LIMITED", "error": msg,
-                        "retry_after": wait})
-        resp.status_code = 429
-        resp.headers["Retry-After"] = str(wait)
-        return resp
+    if not bypass:
+        ok, msg, wait = check_limits(identity, path)
+        if not ok:
+            resp = jsonify({"ok": False, "code": "RATE_LIMITED", "error": msg,
+                            "retry_after": wait})
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(wait)
+            return resp
     return None
 
 
@@ -495,5 +514,6 @@ def after(resp):
             ip_guard_record_failure(client_ip())
     except Exception as exc:
         print(f"[ip_guard] 登录失败事件记录异常：{exc}")
-    write_audit(resp.status_code)
+    if not _distributed_bypass(request.path):
+        write_audit(resp.status_code)
     return resp

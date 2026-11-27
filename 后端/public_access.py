@@ -39,6 +39,7 @@ PUBLIC_PATHS = (
     "/api/after-sales",
     "/api/logistics",
     "/api/upload",
+    "/api/v2",
 )
 
 # 公网禁止访问的路径：商户后台、平台管理、统一入口导航

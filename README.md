@@ -479,6 +479,55 @@ Dify 知识库里的文档不在清理范围内，需要时在 Dify 里手动删
 
 `config.json` 的 `ip_guard.mode` 默认是 `"observe"`（只记录命中到 `cs.audit_log.risk_note`，不拦截）。观察几天确认无误杀后改为 `"enforce"` 才会真正拦截；涉及阈值和名单的改动需重启后端生效。
 
+### 分布式订单 POC（`分布式/`）
+
+目标：把下单从「同步写库」改成「Redis 原子预占 + Kafka 削峰 + 多 Worker 异步落库」，验证秒级 1000–10000 单峰值。原有 `/api/orders` 同步链路保持不变。
+
+```bash
+# 1. 启动 Redis + Kafka 3.9 KRaft 单节点（无需 Zookeeper）
+docker compose up -d
+
+# 2. 创建 16 分区主题（Kafka 自动建的主题只有 1 个分区，会让 8 个 Worker 里只有 1 个干活）
+docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+  --create --if-not-exists --topic poc.orders --partitions 16 --replication-factor 1
+
+# 3. 安装依赖（注意 venv 的 pip 软链可能指向旧路径，推荐用 python -m pip）
+.venv/bin/python -m pip install -r requirements.txt
+
+# 4. 启动后端：必须用 Gunicorn 多进程，Flask 开发服务器在 100 并发下只有 ~19 单/秒
+.venv/bin/gunicorn --workers 8 --threads 4 --worker-class gthread \
+  --bind 127.0.0.1:8000 --timeout 120 --graceful-timeout 30 '后端.app:create_app()'
+
+# 5. 启动 8 个 Worker（另一个终端）；调试时可设 latest 避免重放历史消息
+KB_DIST_AUTO_OFFSET_RESET=latest .venv/bin/python -m 分布式.Worker --workers 8
+```
+
+压测脚本、资源监控脚本与压测报告只保留在本地，不纳入仓库；需要复测时请向项目维护者索取。
+
+接口：
+
+```text
+POST /api/v2/orders/async      # 返回 202 + request_id，需顾客令牌
+GET  /api/v2/orders/async/{id} # 查询 queued / processing / done / failed
+```
+
+请求体与 `/api/orders` 基本一致，额外可传 `request_id` 或用请求头 `X-Request-Id`；同一 `request_id` 重复提交只返回已有状态，不会重复预占。
+
+配置在 `config.json` 的 `distributed` 段：
+
+| 字段 | 含义 |
+| ---- | ---- |
+| `enabled` | 总开关 |
+| `redis_url` / `kafka_brokers` | 中间件地址，可用 `KB_DIST_REDIS_URL` / `KB_DIST_KAFKA_BROKERS` 覆盖 |
+| `topic` / `consumer_group` | Kafka 主题与消费组 |
+| `auto_offset_reset` | 新消费组的起始位点；压测时可设 `latest` 避免重放历史消息 |
+| `status_ttl` / `reservation_ttl` | 状态与预占过期时间（秒） |
+| `catalog_ttl` | 商品目录缓存时间（秒），避免每单抢 `fcntl` 文件锁 |
+| `batch_size` / `poll_timeout_ms` | Worker 批量消费参数 |
+| `bypass_access_control` | **压测专用**：高频入口跳过 IP 判定、限流与逐请求审计；配置模板默认 `false`，只有本地压测时才在 `config.json` 临时打开 |
+
+**POC 边界**：库存以 Redis 为准（MySQL `cs.sku_stock` 只做初始种子），下单成功后 Worker 调 `create_checkout_orders(..., reservation_id="poc:"+request_id)` 跳过 MySQL 行锁预占。它验证的是削峰与并行落库能力，**不是**淘宝级一致性方案。生产化还需要：MySQL 分库分表、Outbox 事务消息、幂等表持久化、消费者重放与监控告警、网关级限流、异地多活。
+
 ## 四、智能分析（用户画像 / 商品购买可能性）
 
 用「算法」把顾客与商品数据变成看得懂的结论：**管理员**看全体用户画像与商品购买可能性，  

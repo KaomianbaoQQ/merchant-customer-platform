@@ -36,6 +36,22 @@
     "reserve_ttl_seconds": 900,
     "cleanup_interval_seconds": 30
   },
+  "distributed": {
+    "_说明": "分布式订单 POC。bypass_access_control=true 时该高频入口跳过 IP 判定/限流/审计，生产环境务必关闭；redis_url/kafka_brokers 可用 KB_DIST_REDIS_URL、KB_DIST_KAFKA_BROKERS 覆盖。",
+    "enabled": true,
+    "redis_url": "redis://127.0.0.1:6379/0",
+    "kafka_brokers": ["127.0.0.1:9092"],
+    "topic": "poc.orders",
+    "consumer_group": "poc-order-workers",
+    "auto_offset_reset": "earliest",
+    "status_ttl": 3600,
+    "reservation_ttl": 900,
+    "catalog_ttl": 30,
+    "bypass_access_control": false,
+    "batch_size": 200,
+    "poll_timeout_ms": 1000,
+    "producer_flush_seconds": 1
+  },
   "database": {
     "host": "127.0.0.1",
     "port": 3306,
