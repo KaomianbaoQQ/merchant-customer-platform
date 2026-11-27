@@ -16,6 +16,20 @@
     "public_read_paths": [],
     "identity_cache_seconds": 2
   },
+  "ip_guard": {
+    "_说明": "IP 风险判定。mode=observe 只记录不拦截，确认误杀率后改 enforce；白名单含本机/内网，仿真压测不受影响。",
+    "enabled": true,
+    "mode": "observe",
+    "whitelist": ["127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"],
+    "blacklist": [],
+    "block_proxy": false,
+    "query_ip": true,
+    "max_login_fail_per_10min": 10,
+    "max_register_per_hour": 20,
+    "max_orders_per_min": 30,
+    "max_accounts_per_ip_per_hour": 20,
+    "max_user_lookup_per_min": 20
+  },
   "default_delay": 300,
   "inventory": {
     "default_stock": 100,

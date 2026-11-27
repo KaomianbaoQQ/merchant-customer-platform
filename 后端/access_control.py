@@ -30,6 +30,8 @@ from 公共.accounts import get_merchant_by_token
 from 公共.admin_auth import verify_token as verify_admin_token
 from 公共.db_config import get_conn
 from 公共.user_auth import verify_customer_token
+from IP检测 import evaluate as ip_guard_evaluate
+from IP检测 import record_login_failure as ip_guard_record_failure
 from .public_access import client_ip
 
 # ---------------------------------------------------------------- 配置
@@ -314,6 +316,7 @@ CREATE TABLE IF NOT EXISTS `audit_log` (
     `status`      SMALLINT     DEFAULT NULL,
     `ip`          VARCHAR(64)  DEFAULT NULL,
     `duration_ms` INT          DEFAULT NULL,
+    `risk_note`   VARCHAR(255) DEFAULT NULL COMMENT 'IP 风险判定命中项',
     PRIMARY KEY (`id`),
     KEY `idx_actor` (`actor_id`, `ts`),
     KEY `idx_ts` (`ts`)
@@ -327,6 +330,17 @@ def ensure_audit_table():
         conn = get_conn()
         with conn.cursor() as cur:
             cur.execute(CREATE_AUDIT_SQL)
+            # 老库升级：补 risk_note 列（MySQL 不支持 IF NOT EXISTS，先查信息表）
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='audit_log' "
+                "AND COLUMN_NAME='risk_note'"
+            )
+            if not (cur.fetchone() or {}).get("n"):
+                cur.execute(
+                    "ALTER TABLE `audit_log` ADD COLUMN `risk_note` "
+                    "VARCHAR(255) DEFAULT NULL COMMENT 'IP 风险判定命中项' AFTER `duration_ms`"
+                )
         conn.commit()
         conn.close()
         return True, "audit_log 表已就绪"
@@ -345,8 +359,8 @@ def write_audit(status):
             cur.execute(
                 "INSERT INTO `audit_log` "
                 "(`ts`,`actor_role`,`actor_id`,`actor_name`,`method`,`path`,"
-                " `query`,`body`,`status`,`ip`,`duration_ms`) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                " `query`,`body`,`status`,`ip`,`duration_ms`,`risk_note`) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
                     datetime.now(),
                     identity["role"] if identity else "anonymous",
@@ -359,6 +373,7 @@ def write_audit(status):
                     int(status),
                     (client_ip() or "")[:64],
                     int((time.time() - getattr(g, "access_started", time.time())) * 1000),
+                    (getattr(g, "ip_risk", "") or "")[:255] or None,
                 ),
             )
         conn.commit()
@@ -413,6 +428,30 @@ def before():
     if not is_enabled():
         return None
 
+    # IP 风险判定：白名单放行；高风险拦截，中风险叠加则要求验证
+    ip = client_ip()
+    try:
+        decision = ip_guard_evaluate(
+            ip, identity=identity, path=path, method=request.method,
+            user_id_hint=(request.args.get("user_id") or "").strip(),
+            headers=request.headers,
+        )
+    except Exception as exc:
+        print(f"[ip_guard] 判定异常，按放行处理：{exc}")
+        decision = None
+    g.ip_risk = decision.note() if decision else ""
+    if decision and decision.action != "allow":
+        blocked = decision.action == "block"
+        resp = jsonify({
+            "ok": False,
+            "code": "IP_BLOCKED" if blocked else "IP_CHALLENGE",
+            "error": ("来源 IP 异常，操作已被拒绝" if blocked
+                      else "来源 IP 异常，请先完成验证"),
+            "risk": decision.reasons,
+        })
+        resp.status_code = 403 if blocked else 429
+        return resp
+
     public = _is_public(path)
     if not public and identity is None:
         resp = jsonify({"ok": False, "code": "NO_AUTH",
@@ -445,8 +484,16 @@ def before():
 
 
 def after(resp):
-    """留痕：所有 /api/* 请求，包含被准入钩子拒绝的请求。"""
+    """记录登录失败事件 + 留痕：所有 /api/* 请求，含被准入钩子拒绝的请求。"""
     if request.method == "OPTIONS" or not request.path.startswith("/api/"):
         return resp
+    try:
+        if resp.status_code >= 400 and any(
+            request.path == p or request.path.startswith(p.rstrip("/") + "/")
+            for p in LOGIN_API
+        ):
+            ip_guard_record_failure(client_ip())
+    except Exception as exc:
+        print(f"[ip_guard] 登录失败事件记录异常：{exc}")
     write_audit(resp.status_code)
     return resp

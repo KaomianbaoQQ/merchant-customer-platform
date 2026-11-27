@@ -16,6 +16,7 @@ from .reviews import bp as reviews_bp
 from .analytics import bp as analytics_bp
 from .cart import bp as cart_bp
 from .upload import bp as upload_bp
+from .ip import bp as ip_bp
 
 ALL_BLUEPRINTS = (
     pages_bp,
@@ -35,6 +36,7 @@ ALL_BLUEPRINTS = (
     analytics_bp,
     cart_bp,
     upload_bp,
+    ip_bp,
 )
 
 

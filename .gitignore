@@ -9,6 +9,8 @@ venv/
 
 # macOS
 .DS_Store
+# 外置卷（exFAT）自动生成的 AppleDouble 元数据文件，不是项目文件
+._*
 
 # 备份文件
 *.bak
