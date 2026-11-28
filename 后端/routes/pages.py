@@ -8,7 +8,7 @@
 """
 import os
 
-from flask import Blueprint, send_from_directory
+from flask import Blueprint, make_response, send_from_directory
 
 from 公共 import store
 
@@ -21,6 +21,27 @@ PLATFORM_FILE = "平台界面.html"
 ENTRY_FILE = "入口.html"
 
 bp = Blueprint("pages", __name__)
+
+
+@bp.get("/robots.txt")
+def robots():
+    """明确告诉爬虫：后台与接口不要抓。
+
+    以前这个路径没有对应路由，安全扫描会报「可访问（200）且可能暴露后台路径」。
+    这里返回真正的纯文本，并在里面显式 Disallow 后台入口。
+    """
+    body = (
+        "User-agent: *\n"
+        "Disallow: /platform\n"
+        "Disallow: /merchant\n"
+        "Disallow: /api/\n"
+        "Disallow: /entry\n"
+        "Allow: /\n"
+    )
+    resp = make_response(body)
+    resp.mimetype = "text/plain"
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
 
 
 @bp.get("/")

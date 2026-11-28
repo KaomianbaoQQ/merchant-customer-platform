@@ -4,6 +4,8 @@
     bootstrap()    启动前自检并建表（含 cs.audit_log 操作留痕表）
     run_server()   启动 HTTP 服务 + 库存预占超时清理线程
 """
+import os
+
 from flask import Flask, jsonify, request
 
 from 售后.order import ensure_tables
@@ -24,11 +26,57 @@ from . import access_control
 MAX_CONTENT_LENGTH = 32 * 1024 * 1024
 
 
-def cors_headers(resp):
-    """统一的跨域响应头。"""
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+# 安全响应头：三端页面与接口共用
+# CSP 目前必须放行 'unsafe-inline'：三个前端都是单文件 HTML，内联 <script> 与
+# onclick 属性大量存在。它的价值在于限制外部脚本/外连域名，不能替代输出转义；
+# 后续把内联事件改成事件委托后，再去掉 unsafe-inline 并加 nonce。
+CSP = (
+    "default-src 'self'; "
+    "base-uri 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "img-src 'self' data: blob: https:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "font-src 'self' data:; "
+    "form-action 'self'"
+)
+
+
+def _cors_allowed_origins():
+    """额外放行的跨域来源（同源永远放行）。
+
+    需要外部页面调接口时在 .env 里配 KB_CORS_ORIGINS=http://a,http://b，
+    默认空集合 —— 不给 ACAO 头，也就是不允许跨域。
+    """
+    raw = os.environ.get("KB_CORS_ORIGINS", "")
+    return {item.strip().rstrip("/") for item in raw.split(",") if item.strip()}
+
+
+def security_headers(resp):
+    """统一响应头：安全头 + 收紧后的 CORS。
+
+    以前是 Access-Control-Allow-Origin: *，等于任何站点都能带着用户凭据
+    读接口；现在只在同源或白名单下回显 Origin。
+    """
+    origin = request.headers.get("Origin")
+    if origin and (origin.rstrip("/") == request.host_url.rstrip("/")
+                   or origin.rstrip("/") in _cors_allowed_origins()):
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Vary"] = "Origin"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    resp.headers["Permissions-Policy"] = (
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    )
+    resp.headers["Content-Security-Policy"] = CSP
+    # 只对 HTTPS 有意义；浏览器在 http 下会忽略 HSTS，本地调试不受影响
+    resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return resp
 
 
@@ -37,7 +85,7 @@ def create_app():
     app = Flask(__name__)
     app.json.ensure_ascii = False
     app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
-    app.after_request(cors_headers)
+    app.after_request(security_headers)
     app.before_request(guard)
     # 统一入口：强制登录 / 角色权限 / 次数限制 / 操作留痕
     # 放在 guard 之后；被公网白名单拦下的请求同样会被 after 钩子留痕
