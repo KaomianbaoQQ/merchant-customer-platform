@@ -2,14 +2,16 @@
 """商城集群节点管理工具：让任意指定机器用一条命令加入订单计算集群。
 
 A（种子节点，一条命令）:
-    ./集群 up                # macOS / Linux：后台常驻，关掉终端也不影响 B/C/D 加入
-    ./集群                   # 前台运行，Ctrl+C 停（调试时看实时日志用）
+    ./集群                   # 后台常驻；缺 Docker/MySQL/Tailscale 会自己开，
+                             # A 自己也跑 Worker，不是只当报名处
+    ./集群 seed              # 前台运行，Ctrl+C 停（调试时看实时日志用）
+    ./集群 down              # 停止种子服务与本机 Worker
     python 集群.py           # Windows
 
     # 会问一句「一共部署几台电脑（含本机 A）」，然后自动完成：
     # 构建/导出 Worker 镜像、创建 MySQL 账号、启动 8899 服务，
     # 并在终端打印其他机器要执行的那一条命令。
-    # 不想交互：python3 集群.py seed --nodes 3
+    # 不想交互：./集群 --nodes 3
 
 任意机器（B / C / D ...），粘贴 A 打印的那一条，每台完全相同：
     Windows PowerShell:
@@ -22,21 +24,25 @@ A（种子节点，一条命令）:
 
 集群状态（库存/锁/订单状态/队列）全部在 A 的 Redis 上，B/C/D 只是算力，关机不影响集群。
 运维（把 python3 换成 python 即 Windows 写法）:
-    ./集群 up / down                              # 后台常驻启动 / 停止种子服务
+    ./集群 / down                                 # 启动（默认后台）/ 全部停止
     python3 集群.py status --seed 100.120.133.27   # 查看在线节点与还差几台
     python3 集群.py invite                         # 重新打印加入命令
     python3 集群.py middleware                     # 查看/启动 A 上的 Redis
     python3 集群.py doctor --seed 100.120.133.27   # 诊断到 Redis/MySQL 的连通性
-    python3 集群.py stop                           # 停止本机 Worker
+    python3 集群.py stop                           # 只停本机 Worker
 
 原理:
+    - 一条命令先做依赖自举：Docker Desktop/OrbStack、MySQL、Tailscale
+      没开就自己开（macOS 用 open -g，不抢焦点；Linux 用 systemctl；
+      Windows 用 net start / 直接拉 exe），起不来才提示要手工执行的那一条。
     - seed 是纯 HTTP 服务（标准库实现，无第三方依赖），端口 8899。
     - /env 返回节点启动所需的全部环境变量；/i、/i.ps1 是自包含引导脚本；
       /slot 按来源 IP 分配节点名（幂等）。
     - 引导脚本负责：检查 Docker → 下载镜像 → docker load → 启动 Worker → 注册节点。
+    - A 自己也会跑一个 Worker 容器（节点名 A），与本机 seed 同生共死由 down 统一停。
     - 每个 Worker 用同一消费组按分区分摊；Redis SET NX 抢占锁防重复落库。
     - 节点心跳写 Redis，status 通过 seed 查询已注册节点。
-    - up 用 subprocess 把 seed 放到独立会话（Windows 用 DETACHED_PROCESS），
+    - 默认后台常驻（subprocess 独立会话，Windows 用 DETACHED_PROCESS），
       输出写 集群日志.txt，PID 记在 集群状态.json，down 按 PID 停。
 
 安全:
@@ -193,6 +199,241 @@ def _run(cmd, check=True, capture=False, env=None, quiet=False):
 
 def _docker_ok():
     return shutil.which("docker") is not None
+
+
+# --------------------------------------------------------------------------
+# 依赖自举：跑一条命令就够了，缺什么自己开
+#   容器运行时（Docker Desktop / OrbStack / dockerd）、MySQL、Tailscale
+#   每一步都打印做了什么；起不来才提示要人手工执行的那一条命令
+# --------------------------------------------------------------------------
+
+WORKERS = int(os.environ.get("KB_DIST_WORKERS", "4"))
+DOCKER_DESKTOP_APPS = ("OrbStack", "Docker", "Rancher Desktop", "Podman Desktop")
+
+
+def _which(*names):
+    for name in names:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def _run_soft(cmd, timeout=60):
+    """执行一条命令，失败不抛异常，返回 (退出码, 合并输出)。用于探测/拉起服务。"""
+    try:
+        r = subprocess.run([str(x) for x in cmd], capture_output=True, text=True,
+                           timeout=timeout)
+        return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+    except Exception as exc:
+        return 127, str(exc)
+
+
+def _port_open(host, port, timeout=2):
+    try:
+        socket.create_connection((str(host), int(port)), timeout).close()
+        return True
+    except Exception:
+        return False
+
+
+def _docker_daemon_ok(cli):
+    """有 docker 命令不等于守护进程活着（Docker Desktop 没启动时就是这样）。"""
+    return _run_soft([cli, "info"], timeout=15)[0] == 0
+
+
+def _start_docker():
+    """确保容器运行时可用；返回运行时命令名，起不来返回 None。"""
+    cli = _which("docker", "podman", "nerdctl")
+    if not cli:
+        return None
+    if _docker_daemon_ok(cli):
+        return cli
+
+    _log(f"{os.path.basename(cli)} 已安装但没在运行，正在自动启动 ...")
+    if sys.platform == "darwin":
+        for app in DOCKER_DESKTOP_APPS:
+            if _run_soft(["open", "-g", "-a", app], timeout=20)[0] == 0:
+                _log(f"已拉起 {app}")
+                break
+    elif os.name == "nt":
+        candidates = [
+            os.path.expandvars(r"%LOCALAPPDATA%\Docker\Docker Desktop.exe"),
+            r"C:\Program Files\Docker\Docker\Docker Desktop.exe",
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Podman\Podman Desktop.exe"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Rancher Desktop\Rancher Desktop.exe"),
+        ]
+        for path in candidates:
+            if path and os.path.exists(path):
+                subprocess.Popen([path], close_fds=True,
+                                 creationflags=0x00000008 | 0x00000200)
+                _log(f"已拉起 {os.path.basename(path)}")
+                break
+    else:
+        for cmd in (["systemctl", "start", "docker"],
+                    ["sudo", "-n", "systemctl", "start", "docker"],
+                    ["service", "docker", "start"],
+                    ["systemctl", "start", "podman"]):
+            if _run_soft(cmd, timeout=90)[0] == 0:
+                _log("已启动：" + " ".join(cmd))
+                break
+
+    for _ in range(90):
+        if _docker_daemon_ok(cli):
+            _log(f"容器运行时就绪：{os.path.basename(cli)}")
+            return cli
+        time.sleep(2)
+    return None
+
+
+def _db_target():
+    """从 config.json 取数据库地址；缺文件时给出可执行的下一步。"""
+    cfg_file = ROOT / "config.json"
+    if not cfg_file.exists():
+        return None, None, ("缺少 config.json：先 cp config.example.json config.json，"
+                            "再把数据库口令填进去")
+    try:
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8")).get("database", {})
+    except Exception as exc:
+        return None, None, f"config.json 解析失败：{exc}"
+    return str(cfg.get("host") or "127.0.0.1"), int(cfg.get("port") or 3306), ""
+
+
+def _ensure_mysql():
+    """MySQL 没监听就本机拉起（容器 / brew / systemctl / net start 依次尝试）。"""
+    host, port, err = _db_target()
+    if err:
+        _log("警告：" + err)
+        return False
+    if _port_open(host, port):
+        return True
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        _log(f"警告：MySQL {host}:{port} 不可达；它不是本机服务，无法自动启动")
+        return False
+
+    _log(f"MySQL 没在 {port} 监听，正在自动启动 ...")
+
+    # 1) 已有的 mysql / mariadb 容器（Exited 状态最常见）
+    cli = _which("docker", "podman", "nerdctl")
+    if cli and _docker_daemon_ok(cli):
+        rc, out = _run_soft([cli, "ps", "-a", "--format", "{{.Names}}|{{.Image}}"])
+        if rc == 0:
+            for line in out.splitlines():
+                name, _, image = line.partition("|")
+                low = image.lower()
+                if name and ("mysql" in low or "mariadb" in low):
+                    if _run_soft([cli, "start", name], timeout=90)[0] == 0:
+                        _log(f"已启动 MySQL 容器 {name}")
+                        break
+
+    # 2) 本机服务
+    if not _port_open(host, port):
+        if sys.platform == "darwin":
+            brew = _which("brew")
+            if brew:
+                _, listing = _run_soft([brew, "services", "list"], timeout=60)
+                installed = {l.split()[0] for l in listing.splitlines()[1:] if l.strip()}
+                for svc in ("mysql", "mysql@8.4", "mysql@8.0", "mariadb"):
+                    if svc in installed and _run_soft(
+                            [brew, "services", "start", svc], timeout=120)[0] == 0:
+                        _log(f"已启动 brew 服务 {svc}")
+                        break
+            if not _port_open(host, port):
+                for starter in (_which("mysql.server"),
+                                "/opt/homebrew/bin/mysql.server",
+                                "/usr/local/mysql/support-files/mysql.server"):
+                    if starter and os.path.exists(starter):
+                        if _run_soft([starter, "start"], timeout=120)[0] == 0:
+                            _log("已启动 mysql.server")
+                            break
+        elif os.name == "nt":
+            for svc in ("MySQL80", "MySQL", "MariaDB"):
+                if _run_soft(["net", "start", svc], timeout=120)[0] == 0:
+                    _log(f"已启动服务 {svc}")
+                    break
+        else:
+            for svc in ("mysql", "mysqld", "mariadb"):
+                if _run_soft(["systemctl", "start", svc], timeout=120)[0] != 0:
+                    _run_soft(["sudo", "-n", "systemctl", "start", svc], timeout=120)
+                if _port_open(host, port):
+                    break
+
+    for _ in range(30):
+        if _port_open(host, port, timeout=1):
+            _log(f"MySQL 就绪：{host}:{port}")
+            return True
+        time.sleep(1)
+    _log("MySQL 还是没起来，请手动执行："
+         + ("brew services start mysql" if sys.platform == "darwin"
+            else "net start MySQL80" if os.name == "nt"
+            else "sudo systemctl start mysql"))
+    return False
+
+
+def _is_tailnet_ip(ip):
+    parts = str(ip or "").split(".")
+    if len(parts) != 4 or parts[0] != "100" or not all(p.isdigit() for p in parts):
+        return False
+    return 64 <= int(parts[1]) <= 127
+
+
+def _tailscale_installed():
+    if _which("tailscale"):
+        return True
+    if sys.platform == "darwin":
+        return os.path.exists("/Applications/Tailscale.app")
+    if os.name == "nt":
+        return os.path.exists(r"C:\Program Files\Tailscale\tailscale.exe")
+    return os.path.exists("/usr/bin/tailscaled") or os.path.exists("/usr/sbin/tailscaled")
+
+
+def _ensure_tailscale():
+    """尽量把 Tailscale 拉起来；没登录不阻塞部署，只提示。"""
+    ip = _advertise_ip()
+    if _is_tailnet_ip(ip):
+        return ip
+    if not _tailscale_installed():
+        _log(f"提示：本机没装 Tailscale，将使用 {ip}；其他机器需在同一网段，"
+             f"或装好 Tailscale 后再跑一次")
+        return ip
+
+    _log("没拿到 100.x 的 Tailscale 地址，尝试启动 Tailscale ...")
+    if sys.platform == "darwin":
+        _run_soft(["open", "-g", "-a", "Tailscale"], timeout=20)
+    elif os.name == "nt":
+        for path in (r"C:\Program Files\Tailscale\Tailscale.exe",
+                     os.path.expandvars(r"%LOCALAPPDATA%\Tailscale\Tailscale.exe")):
+            if os.path.exists(path):
+                subprocess.Popen([path], close_fds=True, creationflags=0x00000008)
+                break
+    else:
+        for cmd in (["systemctl", "start", "tailscaled"],
+                    ["sudo", "-n", "systemctl", "start", "tailscaled"]):
+            if _run_soft(cmd, timeout=60)[0] == 0:
+                break
+
+    for _ in range(20):
+        ip = _advertise_ip()
+        if _is_tailnet_ip(ip):
+            _log(f"Tailscale 已连接：{ip}")
+            return ip
+        time.sleep(1)
+    _log("仍未拿到 Tailscale 地址（可能未登录）。本机部署不受影响，"
+         "但其他机器要加入必须连到同一个 Tailnet。")
+    return _advertise_ip()
+
+
+def _ensure_runtime(need_docker=True, need_tailscale=True):
+    """把部署必需、但经常忘记开的东西一次性拉起来。"""
+    if need_docker:
+        cli = _start_docker()
+        if not cli:
+            raise RuntimeError(
+                "容器运行时没起来。请打开 Docker Desktop 或 OrbStack 后重试；"
+                "Linux 执行 sudo systemctl start docker")
+    _ensure_mysql()
+    if need_tailscale:
+        _ensure_tailscale()
 
 
 def _load_state():
@@ -392,15 +633,35 @@ def _ensure_remote_redis(url):
     _log(f"外部 Redis 可用：{host}:{port}")
 
 
+WORKER_SCHEMA = "2"   # 与 分布式/Dockerfile.worker 的 LABEL kb.worker.schema 对应
+
+
+def _image_schema():
+    r = _run(["docker", "image", "inspect", "-f",
+              '{{index .Config.Labels "kb.worker.schema"}}', IMAGE_NAME],
+             check=False, capture=True, quiet=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _image_id(ref=IMAGE_NAME):
+    r = _run(["docker", "image", "inspect", "-f", "{{.Id}}", ref],
+             check=False, capture=True, quiet=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
 def _ensure_image():
-    """确保 Worker 镜像存在；不存在则构建。"""
+    """确保 Worker 镜像存在且包含下单依赖；缺失或旧版本就重建。"""
     if not _docker_ok():
         raise RuntimeError("未找到 docker，无法构建/加载 Worker 镜像")
     r = _run(["docker", "image", "inspect", IMAGE_NAME], check=False, capture=True)
     if r.returncode == 0:
-        _log("Worker 镜像已存在")
-        return
-    _log("Worker 镜像不存在，开始构建")
+        schema = _image_schema()
+        if schema == WORKER_SCHEMA:
+            _log("Worker 镜像已存在")
+            return
+        _log(f"Worker 镜像版本过旧（{schema or '无标记'}），自动重建 ...")
+    else:
+        _log("Worker 镜像不存在，开始构建")
     build = ROOT / "分布式" / "构建Worker镜像.sh"
     if not build.exists():
         raise RuntimeError(f"未找到构建脚本 {build}")
@@ -909,9 +1170,74 @@ def _print_invite(advertise, total, online=None):
     print("", flush=True)
 
 
-def cmd_seed(args):
+def _ensure_local_worker(ctx):
+    """A 自己也算一个计算节点：本机 Worker 没跑就自动拉起来。
+
+    以前只有 B/C/D 在算，A 只当「报名处」，白白闲着。这里复用 join 的
+    容器出网自检：bridge 不通（梯子 TUN）就自动切 host。
+    """
     if not _docker_ok():
-        raise RuntimeError("seed 节点需要 docker 以构建 Worker 镜像")
+        return
+    r = _run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
+             check=False, capture=True, quiet=True)
+    if r.returncode == 0 and r.stdout.strip() == "true":
+        current = _run(["docker", "inspect", "-f", "{{.Image}}", CONTAINER],
+                       check=False, capture=True, quiet=True).stdout.strip()
+        if current and current == _image_id():
+            _log("本机 Worker 已在运行（节点 A，镜像已是最新），直接复用")
+            return
+        _log("本机 Worker 还在用旧镜像，按新镜像重建 ...")
+
+    env = {
+        "KB_IMAGE": IMAGE_NAME,
+        "KB_DB_HOST": ctx.mysql_host,
+        "KB_DB_PORT": "3306",
+        "KB_DB_USER": DB_USER,
+        "KB_DB_NAME": "cs",
+        "KB_DIST_BACKEND": ctx.backend,
+        "KB_DIST_REDIS_URL": ctx.redis_url,
+        "KB_DIST_TOPIC": "poc.orders",
+        "KB_DIST_CONSUMER_GROUP": "poc-order-workers",
+    }
+    if not env["KB_DB_HOST"] or not env["KB_DIST_REDIS_URL"]:
+        return
+
+    targets = _targets_from_env(env)
+    netmode = "bridge"
+    ok, out = _probe_network(env["KB_IMAGE"], targets, "bridge")
+    if not ok:
+        _log("本机 Worker 在 bridge 网络下连不上集群，改用 host 重试 ...")
+        ok2, out2 = _probe_network(env["KB_IMAGE"], targets, "host")
+        if ok2:
+            netmode = "host"
+            _log("host 网络可用（已绕过梯子对容器流量的劫持）")
+        else:
+            _log("警告：本机 Worker 自检失败，A 暂不参与计算（B/C/D 不受影响）")
+            for line in (out + "\n" + out2).splitlines():
+                if line.strip():
+                    _log("  " + line.strip())
+            return
+
+    _run(["docker", "rm", "-f", CONTAINER], check=False, capture=True, quiet=True)
+    _run(["docker", "run", "-d", "--name", CONTAINER, "--restart", "unless-stopped",
+          "--network", netmode,
+          "-e", f"KB_DB_HOST={env['KB_DB_HOST']}",
+          "-e", f"KB_DB_PORT={env['KB_DB_PORT']}",
+          "-e", f"KB_DB_USER={env['KB_DB_USER']}",
+          "-e", f"KB_DB_PASSWORD={ctx.password}",
+          "-e", f"KB_DB_NAME={env['KB_DB_NAME']}",
+          "-e", f"KB_DIST_BACKEND={ctx.backend}",
+          "-e", f"KB_DIST_REDIS_URL={ctx.redis_url}",
+          "-e", f"KB_DIST_TOPIC={env['KB_DIST_TOPIC']}",
+          "-e", f"KB_DIST_CONSUMER_GROUP={env['KB_DIST_CONSUMER_GROUP']}",
+          "-e", "KB_DIST_NODE_NAME=A",
+          "-e", f"KB_DIST_WORKERS={WORKERS}",
+          env["KB_IMAGE"]])
+    _log(f"本机 Worker 已启动（节点 A，{WORKERS} 进程）")
+
+
+def cmd_seed(args):
+    _ensure_runtime(need_docker=True, need_tailscale=not args.advertise)
 
     advertise = args.advertise or _advertise_ip()
     mysql_host = args.mysql_host or advertise
@@ -1008,6 +1334,7 @@ def cmd_seed(args):
     if ctx.share_password:
         print("提示：/env 会下发数据库口令，仅供 Tailnet 内部使用；"
               "如需更严格请用 --no-share-password 重启 seed。", flush=True)
+    _ensure_local_worker(ctx)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1051,10 +1378,27 @@ def cmd_up(args):
         _print_invite(advertise, int(state.get("expect") or 2), _online_count(advertise))
         return
 
+    # 先把自己该开的开好，再谈部署；否则后台进程只会把错误写进日志，人看不见
+    _ensure_runtime(need_docker=True, need_tailscale=not args.advertise)
+
     total = args.nodes or _ask_count(int(state.get("expect") or 2))
     total = max(1, min(int(total), 99))
     argv = [sys.executable, str(ROOT / "集群.py"), "seed",
             "--advertise", advertise, "--nodes", str(total)]
+    if getattr(args, "db_password", ""):
+        argv += ["--db-password", args.db_password]
+    if getattr(args, "mysql_host", ""):
+        argv += ["--mysql-host", args.mysql_host]
+    if getattr(args, "allow_host", "") and args.allow_host != DEFAULT_ALLOW_HOST:
+        argv += ["--allow-host", args.allow_host]
+    if getattr(args, "redis_url", ""):
+        argv += ["--redis-url", args.redis_url]
+    if getattr(args, "backend", "redis") != "redis":
+        argv += ["--backend", args.backend]
+    if getattr(args, "kafka_brokers", ""):
+        argv += ["--kafka-brokers", args.kafka_brokers]
+    if getattr(args, "no_share_password", False):
+        argv += ["--no-share-password"]
     _log(f"后台启动种子服务（{total} 台），日志：{LOG_FILE.name}")
     kw = {}
     if os.name == "nt":
@@ -1088,18 +1432,26 @@ def cmd_up(args):
 def cmd_down(args):
     state = _load_state()
     pid = int(state.get("seed_pid") or 0)
-    if not pid:
-        raise RuntimeError(f"没有记录后台种子服务的 PID；如果是在前台窗口启动的，"
-                           f"回那个窗口按 Ctrl+C")
-    try:
-        if os.name == "nt":
-            _run(["taskkill", "/PID", str(pid), "/F"], check=False, capture=True)
+    if pid:
+        try:
+            if os.name == "nt":
+                _run(["taskkill", "/PID", str(pid), "/F"], check=False, capture=True)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            _log(f"进程 {pid} 已经不在了，清掉记录")
         else:
-            os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        _log(f"进程 {pid} 已经不在了，清掉记录")
+            _log(f"已停止后台种子服务（PID {pid}）")
     else:
-        _log(f"已停止后台种子服务（PID {pid}）")
+        _log("没有记录后台种子服务的 PID；如果它是在前台窗口启动的，回那个窗口按 Ctrl+C")
+
+    # 本机 Worker 也是这个集群的一部分，一起停，别留下一个连不上服务的空转容器
+    if _docker_ok():
+        r = _run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
+                 check=False, capture=True, quiet=True)
+        if r.returncode == 0 and r.stdout.strip() == "true":
+            _run(["docker", "stop", CONTAINER], check=False, capture=True)
+            _log(f"已停止本机 Worker 容器 {CONTAINER}")
     state.pop("seed_pid", None)
     _save_state(state)
 
@@ -1456,25 +1808,33 @@ def cmd_stop(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="商城集群节点管理工具（直接运行 = 部署 A 并打印其他机器的加入命令）")
+    p = argparse.ArgumentParser(
+        description="商城集群工具：A 上直接运行即可（缺什么自己开），并打印其他机器的加入命令")
     sub = p.add_subparsers(dest="cmd")
 
-    sp = sub.add_parser("seed", help="启动种子节点服务（A 运行一次）")
-    sp.add_argument("--advertise", default="", help="对外公布的种子 IP（默认自动取 Tailscale 地址）")
-    sp.add_argument("--db-password", default="", help="数据库口令；不填则自动生成并复用")
-    sp.add_argument("--nodes", type=int, default=0,
-                    help="一共几台机器（含本机 A）；不填则交互询问")
-    sp.add_argument("--mysql-host", default="", help="MySQL 对外地址，默认同 --advertise")
-    sp.add_argument("--allow-host", default=DEFAULT_ALLOW_HOST,
-                    help="MySQL 账号允许的来源网段，默认覆盖整个 Tailnet（100 网段）")
-    sp.add_argument("--redis-url", default="",
-                    help="外部 Redis 地址；不填则在 A 本机启动/复用 Redis（推荐）")
-    sp.add_argument("--backend", choices=("redis", "kafka"), default="redis",
-                    help="队列后端：redis（默认，无需 Kafka）或 kafka")
-    sp.add_argument("--kafka-brokers", default="",
-                    help="仅 --backend kafka 时需要，如 100.101.145.17:9092")
-    sp.add_argument("--no-share-password", action="store_true",
-                    help="不通过 /env 下发口令（节点需自行设置 KB_DB_PASSWORD）")
+    def seed_args(sp):
+        sp.add_argument("--advertise", default="", help="对外公布的种子 IP（默认自动取 Tailscale 地址）")
+        sp.add_argument("--db-password", default="", help="数据库口令；不填则自动生成并复用")
+        sp.add_argument("--nodes", type=int, default=0,
+                        help="一共几台机器（含本机 A）；不填则交互询问")
+        sp.add_argument("--mysql-host", default="", help="MySQL 对外地址，默认同 --advertise")
+        sp.add_argument("--allow-host", default=DEFAULT_ALLOW_HOST,
+                        help="MySQL 账号允许的来源网段，默认覆盖整个 Tailnet（100 网段）")
+        sp.add_argument("--redis-url", default="",
+                        help="外部 Redis 地址；不填则在 A 本机启动/复用 Redis（推荐）")
+        sp.add_argument("--backend", choices=("redis", "kafka"), default="redis",
+                        help="队列后端：redis（默认，无需 Kafka）或 kafka")
+        sp.add_argument("--kafka-brokers", default="",
+                        help="仅 --backend kafka 时需要，如 100.101.145.17:9092")
+        sp.add_argument("--no-share-password", action="store_true",
+                        help="不通过 /env 下发口令（节点需自行设置 KB_DB_PASSWORD）")
+
+    sp = sub.add_parser("up", help="后台常驻（默认：直接运行 ./集群 就是它）")
+    seed_args(sp)
+    sp.set_defaults(func=cmd_up)
+
+    sp = sub.add_parser("seed", help="前台运行种子服务（调试用，Ctrl+C 停）")
+    seed_args(sp)
     sp.set_defaults(func=cmd_seed)
 
     sp = sub.add_parser("invite", help="重新打印发给其他机器的那一条命令")
@@ -1482,12 +1842,7 @@ def main():
     sp.add_argument("--nodes", type=int, default=0, help="一共几台机器（含 A）")
     sp.set_defaults(func=cmd_invite)
 
-    sp = sub.add_parser("up", help="后台常驻种子服务（关掉终端也不影响其他机器加入）")
-    sp.add_argument("--advertise", default="", help="对外公布的种子 IP")
-    sp.add_argument("--nodes", type=int, default=0, help="一共几台机器（含 A）")
-    sp.set_defaults(func=cmd_up)
-
-    sp = sub.add_parser("down", help="停止后台常驻的种子服务")
+    sp = sub.add_parser("down", help="停止种子服务与本机 Worker")
     sp.set_defaults(func=cmd_down)
 
     sp = sub.add_parser("join", help="加入集群（本机有 Python 时使用）")
@@ -1516,11 +1871,12 @@ def main():
 
     argv = sys.argv[1:]
     known = {"seed", "invite", "up", "down", "join", "doctor", "status", "middleware", "stop"}
-    if argv and argv[0] not in known and argv[0] not in ("-h", "--help"):
-        # 不带子命令 = 一条命令完成部署（Homebrew 式），其余参数透传给 seed
-        argv = ["seed"] + argv
-    elif not argv:
-        argv = ["seed"]
+    if not argv:
+        # 直接运行 = 后台常驻部署（Homebrew 式：一条命令，不用记 up）
+        argv = ["up"]
+    elif argv[0] not in known and argv[0] not in ("-h", "--help"):
+        # 只给参数不给子命令时，同样走 up，参数原样透传
+        argv = ["up"] + argv
     args = p.parse_args(argv)
     if getattr(args, "name", None) == "":
         args.name = ""

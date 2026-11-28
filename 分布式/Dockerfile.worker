@@ -10,6 +10,9 @@
 ARG PYTHON_BASE=docker.m.daocloud.io/library/python:3.11-slim
 FROM ${PYTHON_BASE}
 
+# 镜像内容版本：集群.py 用它判断要不要重建（缺 store.py 的旧镜像会下单失败）
+LABEL kb.worker.schema="2"
+
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Shanghai
@@ -28,6 +31,12 @@ COPY 公共/__init__.py /app/公共/__init__.py
 COPY 公共/app_config.py /app/公共/app_config.py
 COPY 公共/db_config.py /app/公共/db_config.py
 COPY 公共/inventory.py /app/公共/inventory.py
+# 下单要按商品目录校验名称/价格：这三件缺一个就会报「商品服务不可用」
+COPY 公共/store.py /app/公共/store.py
+COPY 公共/platform_state.py /app/公共/platform_state.py
+COPY 公共/chat_store.py /app/公共/chat_store.py
+COPY 商户界面/products.json /app/商户界面/products.json
+COPY 商户界面/platform_state.json /app/商户界面/platform_state.json
 
 COPY 售后/__init__.py /app/售后/__init__.py
 COPY 售后/order.py /app/售后/order.py
@@ -40,7 +49,7 @@ COPY 物流/waybill.py /app/物流/waybill.py
 COPY config.example.json /app/config.example.json
 
 RUN pip install --no-cache-dir \
-    PyMySQL>=1.1 redis>=5.0 kafka-python>=2.0.2
+    PyMySQL>=1.1 redis>=5.0 kafka-python>=2.0.2 pymongo>=4.6
 
 COPY 分布式/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
