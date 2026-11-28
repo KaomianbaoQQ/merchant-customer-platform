@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""商城集群节点管理工具：让任意指定机器一键加入订单计算集群。
-
-设计目标：把 A/B 双方繁琐的手动步骤压缩成各一条命令。
+"""商城集群节点管理工具：让任意指定机器用一条命令加入订单计算集群。
 
 A（种子节点，只需跑一次）:
-    python 集群.py seed --advertise 100.120.133.27 --db-password <口令>
-    # 启动后对外提供：集群配置 / Worker 镜像 / 节点注册与查询
-    # 并自动创建 B 机器需要的 MySQL 账号（幂等）
+    python 集群.py seed --advertise 100.120.133.27
 
-任意机器（B / C / D ...，想加几台加几台）:
-    python 集群.py join --seed 100.120.133.27 --name B --db-password <口令>
+    # 启动后自动完成：构建/导出 Worker 镜像、创建 MySQL 账号、启动 8899 服务，
+    # 并在终端打印其他机器要执行的那一条命令。
+
+任意机器（B / C / D ...）:
+    Windows PowerShell:
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing http://100.120.133.27:8899/join.ps1 -OutFile $env:TEMP\\kb-join.ps1; & $env:TEMP\\kb-join.ps1"
+    macOS / Linux:
+        curl -fsSL http://100.120.133.27:8899/join.sh | sh
+
+    # 两台机器都只需要这一条，不用装 Python、不用先传文件、不用手填口令。
 
 运维:
     python 集群.py status --seed 100.120.133.27   # 查看在线计算节点
@@ -17,25 +21,27 @@ A（种子节点，只需跑一次）:
 
 原理:
     - seed 是纯 HTTP 服务（标准库实现，无第三方依赖），端口 8899。
-    - join 从 seed 拉取配置与镜像 tar，docker load 后按 Host 网络启动 Worker。
+    - /env 返回节点启动所需的全部环境变量；/join.ps1、/join.sh 是自包含引导脚本。
+    - 引导脚本负责：检查 Docker → 下载镜像 → docker load → 启动 Worker → 注册节点。
     - 每个 Worker 用同一 Kafka 消费组按分区分摊；Redis SET NX 抢占锁防重复落库。
-    - 节点心跳写 Redis，status 通过 seed 查询在线节点。
+    - 节点心跳写 Redis，status 通过 seed 查询已注册节点。
 
 安全:
-    - 口令只通过命令行/环境变量传入，不写进镜像、配置或交付文件。
+    - 默认由 seed 生成随机数据库口令，随 /env 下发（仅 Tailnet 内可达）。
+      需要更严格时用 --no-share-password，此时口令只走命令行/环境变量。
     - seed 服务仅供 Tailnet 内部使用，不要暴露到公网。
 """
 import argparse
 import http.server
 import json
 import os
+import secrets
 import shutil
 import socket
+import string
 import subprocess
 import sys
-import threading
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -44,31 +50,50 @@ STATE_FILE = ROOT / "集群状态.json"
 IMAGE_TAR = ROOT / "B节点计算交付包" / "Worker镜像.tar"
 SEED_PORT = int(os.environ.get("KB_CLUSTER_PORT", "8899"))
 CONTAINER = "kb-order-worker"
-
-# seed 对外发布的配置（不含任何口令）
-PUBLIC_CONFIG = {
-    "redis_url": "redis://100.101.145.17:6379/0",
-    "kafka_brokers": "100.101.145.17:9092",
-    "mysql_host": "100.120.133.27",
-    "mysql_port": 3306,
-    "mysql_user": "poc_worker",
-    "mysql_db": "cs",
-    "topic": "poc.orders",
-    "consumer_group": "poc-order-workers",
-    "image": "kb-order-worker:latest",
-}
+IMAGE_NAME = os.environ.get("KB_IMAGE_NAME", "kb-order-worker:latest")
+DB_USER = "poc_worker"
+DEFAULT_ALLOW_HOST = os.environ.get("KB_ALLOW_HOST", "100.%")
+# Worker 建表会执行 CREATE TABLE IF NOT EXISTS / ALTER TABLE ADD COLUMN
+GRANT_TABLES = ("order", "operate_log", "sku_stock", "stock_reservation",
+                "stock_reservation_item", "logistics")
+GRANT_PRIVS = "SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX"
 
 
 def _log(msg):
     print(f"[集群] {msg}", flush=True)
 
 
-def _run(cmd, check=True, capture=False):
-    _log("$ " + " ".join(str(x) for x in cmd))
+def _mask(cmd):
+    out = []
+    hide_next = False
+    for item in cmd:
+        s = str(item)
+        if hide_next:
+            out.append("***")
+            hide_next = False
+            continue
+        if s == "-p":
+            out.append(s)
+            hide_next = True
+            continue
+        if s.startswith("-p") and len(s) > 2:
+            out.append("-p***")
+            continue
+        if s.startswith("KB_DB_PASSWORD=") or s.startswith("--password="):
+            out.append(s.split("=", 1)[0] + "=***")
+            continue
+        out.append(s)
+    return " ".join(out)
+
+
+def _run(cmd, check=True, capture=False, env=None):
+    _log("$ " + _mask(cmd))
     r = subprocess.run([str(x) for x in cmd], check=False,
-                       capture_output=capture, text=True)
+                       capture_output=capture, text=True, env=env)
     if check and r.returncode != 0:
-        raise RuntimeError(f"命令失败（退出码 {r.returncode}）：{' '.join(str(x) for x in cmd)}")
+        detail = (r.stderr or "").strip()[:300] if capture else ""
+        raise RuntimeError(f"命令失败（退出码 {r.returncode}）：{' '.join(str(x) for x in cmd)}"
+                           + (f" — {detail}" if detail else ""))
     return r
 
 
@@ -87,35 +112,56 @@ def _save_state(data):
     STATE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-# --------------------------------------------------------------------------
-# seed：种子节点服务
-# --------------------------------------------------------------------------
+def _gen_password(length=20):
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
 
-def _create_mysql_account(db_password):
-    """幂等创建 B/C/D 机器使用的 MySQL 账号。"""
-    sql_file = ROOT / "分布式" / "A节点_创建B计算账号.sql"
-    if not sql_file.exists():
-        _log(f"警告：未找到 {sql_file}，跳过账号创建")
-        return
-    content = sql_file.read_text(encoding="utf-8").replace("PASSWORD_HERE", db_password)
-    tmp = ROOT / ".集群_临时账号.sql"
-    tmp.write_text(content, encoding="utf-8")
-    try:
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-        db = cfg.get("database", {})
-        cmd = ["mysql", f"-h{db.get('host', '127.0.0.1')}",
-               f"-u{db.get('user', 'root')}", f"-p{db.get('password', '')}"]
-        _run(cmd + ["-e", f"source {tmp}"], check=True)
-        _log("MySQL 计算账号已就绪")
-    finally:
-        tmp.unlink(missing_ok=True)
+
+def _mysql_exec(sql_text):
+    """以 root 执行一段 SQL（口令走 MYSQL_PWD，不走命令行与日志）。"""
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8")).get("database", {})
+    env = dict(os.environ)
+    env["MYSQL_PWD"] = str(cfg.get("password", ""))
+    cmd = ["mysql", f"-h{cfg.get('host', '127.0.0.1')}",
+           f"-P{cfg.get('port', 3306)}", f"-u{cfg.get('user', 'root')}"]
+    _log("$ " + " ".join(cmd) + "  (SQL 走标准输入)")
+    r = subprocess.run(cmd, input=sql_text, capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        detail = (r.stderr or "").strip()[:300]
+        raise RuntimeError(f"执行 SQL 失败：{detail}")
+    return r
+
+
+def _ensure_mysql_account(password, allow_host):
+    """幂等创建/更新计算节点用的 MySQL 账号（按来源网段授权，支持任意机器加入）。"""
+    grants = "\n".join(
+        f"GRANT {GRANT_PRIVS} ON cs.`{t}` TO '{DB_USER}'@'{allow_host}';"
+        for t in GRANT_TABLES
+    )
+    sql = f"""-- 由 集群.py seed 自动生成
+CREATE USER IF NOT EXISTS '{DB_USER}'@'{allow_host}' IDENTIFIED BY '{password}';
+ALTER USER '{DB_USER}'@'{allow_host}' IDENTIFIED BY '{password}';
+{grants}
+FLUSH PRIVILEGES;
+"""
+    _mysql_exec(sql)
+    _log(f"MySQL 计算账号已就绪：{DB_USER}@{allow_host}")
+
+
+def _verify_mysql_account(password, host):
+    """从 A 侧用计算账号连一次，验证授权与口令可用。"""
+    env = dict(os.environ)
+    env["MYSQL_PWD"] = password
+    r = _run(["mysql", f"-h{host}", "-P3306", f"-u{DB_USER}", "-e",
+              "SELECT 1 AS ok;"], check=False, capture=True, env=env)
+    return r.returncode == 0, (r.stderr or "").strip()[:200]
 
 
 def _ensure_image():
     """确保 Worker 镜像存在；不存在则构建。"""
     if not _docker_ok():
         raise RuntimeError("未找到 docker，无法构建/加载 Worker 镜像")
-    r = _run(["docker", "image", "inspect", PUBLIC_CONFIG["image"]], check=False, capture=True)
+    r = _run(["docker", "image", "inspect", IMAGE_NAME], check=False, capture=True)
     if r.returncode == 0:
         _log("Worker 镜像已存在")
         return
@@ -126,45 +172,329 @@ def _ensure_image():
     _run(["sh", str(build)])
 
 
-class _SeedHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        _log("HTTP " + (fmt % args))
+# --------------------------------------------------------------------------
+# 引导脚本模板（seed 动态注入地址与参数）
+# --------------------------------------------------------------------------
 
-    def _send(self, code, body, ctype="application/json; charset=utf-8"):
-        if isinstance(body, (dict, list)):
-            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        elif isinstance(body, str):
-            body = body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+JOIN_SH = r"""#!/bin/sh
+# 商城计算节点一键加入脚本（由 A 的 seed 服务动态生成，无需手工修改）
+set -eu
+SEED='__SEED__'
+CONTAINER='kb-order-worker'
+say() { printf '[集群] %s\n' "$*"; }
+die() { printf '[集群] 失败：%s\n' "$*" >&2; exit 1; }
 
-    def do_GET(self):
-        path = self.path.split("?", 1)[0]
-        if path == "/health":
-            self._send(200, {"ok": True, "role": "seed"})
-        elif path == "/config":
-            self._send(200, PUBLIC_CONFIG)
-        elif path == "/image":
-            if not IMAGE_TAR.exists():
-                self._send(404, {"error": "镜像文件不存在，请先在 A 执行导出"})
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(IMAGE_TAR.stat().st_size))
+say "本机加入计算集群，种子节点 $SEED"
+
+command -v docker >/dev/null 2>&1 || die "未找到 docker，请先安装并启动 Docker"
+docker info >/dev/null 2>&1 || die "Docker 未运行，请先启动 Docker"
+
+ENVFILE=$(mktemp)
+if command -v curl >/dev/null 2>&1; then
+  curl -fsS "$SEED/env" -o "$ENVFILE" || die "连不上种子节点（检查 Tailscale 与 A 上的 seed 是否在运行）"
+else
+  wget -qO "$ENVFILE" "$SEED/env" || die "连不上种子节点（检查 Tailscale 与 A 上的 seed 是否在运行）"
+fi
+get() { sed -n "s/^$1=//p" "$ENVFILE" | head -n 1 | tr -d '\r'; }
+IMAGE=$(get KB_IMAGE)
+DB_HOST=$(get KB_DB_HOST)
+DB_PORT=$(get KB_DB_PORT)
+DB_USER=$(get KB_DB_USER)
+DB_PASS=$(get KB_DB_PASSWORD)
+DB_NAME=$(get KB_DB_NAME)
+REDIS_URL=$(get KB_DIST_REDIS_URL)
+KAFKA=$(get KB_DIST_KAFKA_BROKERS)
+TOPIC=$(get KB_DIST_TOPIC)
+GROUP=$(get KB_DIST_CONSUMER_GROUP)
+[ -n "$IMAGE" ] || die "/env 返回异常，未拿到 KB_IMAGE"
+if [ -z "$DB_PASS" ]; then DB_PASS="${KB_DB_PASSWORD:-}"; fi
+[ -n "$DB_PASS" ] || die "缺少数据库口令，请设置环境变量 KB_DB_PASSWORD 后重试"
+
+NODE="${KB_NODE_NAME:-$(hostname 2>/dev/null || echo node)}"
+WORKERS="${KB_DIST_WORKERS:-4}"
+say "节点=$NODE 进程=$WORKERS MySQL=$DB_HOST Redis=$REDIS_URL"
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  say "首次加入：下载 Worker 镜像（约 47MB）..."
+  TAR="${TMPDIR:-/tmp}/kb-worker.tar"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS "$SEED/image" -o "$TAR" || die "镜像下载失败"
+  else
+    wget -qO "$TAR" "$SEED/image" || die "镜像下载失败"
+  fi
+  say "加载镜像 ..."
+  docker load -i "$TAR" >/dev/null || die "docker load 失败"
+  rm -f "$TAR"
+else
+  say "本地已有 Worker 镜像，跳过下载"
+fi
+
+docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+say "启动 Worker 容器 ..."
+docker run -d --name "$CONTAINER" --restart unless-stopped \
+  -e "KB_DB_HOST=$DB_HOST" -e "KB_DB_PORT=$DB_PORT" \
+  -e "KB_DB_USER=$DB_USER" -e "KB_DB_PASSWORD=$DB_PASS" -e "KB_DB_NAME=$DB_NAME" \
+  -e "KB_DIST_REDIS_URL=$REDIS_URL" -e "KB_DIST_KAFKA_BROKERS=$KAFKA" \
+  -e "KB_DIST_TOPIC=$TOPIC" -e "KB_DIST_CONSUMER_GROUP=$GROUP" \
+  -e "KB_DIST_NODE_NAME=$NODE" -e "KB_DIST_WORKERS=$WORKERS" \
+  "$IMAGE" >/dev/null || die "容器启动失败"
+
+sleep 6
+RUNNING=$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || echo false)
+if [ "$RUNNING" != "true" ]; then
+  say "容器未能保持运行，最近日志："
+  docker logs --tail 40 "$CONTAINER" 2>&1 || true
+  die "Worker 启动后退出。常见原因：A 的 MySQL 未放行、Redis/Kafka 不可达、口令错误。"
+fi
+say "容器运行中，最近日志："
+docker logs --tail 12 "$CONTAINER" 2>&1 || true
+
+BODY=$(printf '{"name":"%s","workers":%s,"hostname":"%s"}' "$NODE" "$WORKERS" "$(hostname 2>/dev/null || echo unknown)")
+if command -v curl >/dev/null 2>&1; then
+  curl -fsS -X POST "$SEED/nodes" -H 'Content-Type: application/json' -d "$BODY" >/dev/null 2>&1 \
+    && say "节点已注册到种子服务" || say "警告：节点注册失败（不影响 Worker 运行）"
+fi
+
+say "完成。实时日志：docker logs -f kb-order-worker"
+say "停止本机计算：docker rm -f kb-order-worker"
+"""
+
+JOIN_PS1 = r"""# 商城计算节点一键加入脚本（由 A 的 seed 服务动态生成）
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Seed = '__SEED__'
+$Container = 'kb-order-worker'
+
+function Info([string]$m) { Write-Host "[集群] $m" -ForegroundColor Cyan }
+function Warn([string]$m) { Write-Host "[集群] $m" -ForegroundColor Yellow }
+function Fail([string]$m) { Write-Host "[集群] 失败：$m" -ForegroundColor Red; exit 1 }
+
+Info "本机加入计算集群，种子节点 $Seed"
+
+# 1. Docker
+$ver = ''
+try { $ver = (& docker version --format '{{.Server.Version}}' 2>$null | Out-String).Trim() } catch { $ver = '' }
+if ($LASTEXITCODE -ne 0 -or -not $ver) {
+    Fail 'Docker 未运行。请先启动 Docker Desktop，等提示 Engine running 后重试。'
+}
+Info "Docker $ver 就绪"
+
+# 2. 集群参数
+Info '获取集群参数 ...'
+try {
+    $resp = Invoke-WebRequest -Uri "$Seed/env" -UseBasicParsing -TimeoutSec 20
+} catch {
+    Fail "连不上种子节点。请确认 Tailscale 已连接、A 上的 seed 仍在运行。原始错误：$($_.Exception.Message)"
+}
+$map = @{}
+foreach ($line in ($resp.Content -split "`r?`n")) {
+    if ($line -match '^([A-Z0-9_]+)=(.*)$') { $map[$Matches[1]] = $Matches[2] }
+}
+if (-not $map.ContainsKey('KB_IMAGE')) { Fail '/env 返回内容异常，未找到 KB_IMAGE' }
+
+$dbPass = ''
+if ($map.ContainsKey('KB_DB_PASSWORD')) { $dbPass = $map['KB_DB_PASSWORD'] }
+if (-not $dbPass) { $dbPass = $env:KB_DB_PASSWORD }
+if (-not $dbPass) { Fail '缺少数据库口令，请先设置环境变量 KB_DB_PASSWORD 再运行' }
+
+$nodeName = $env:KB_NODE_NAME
+if (-not $nodeName) { $nodeName = $env:COMPUTERNAME }
+$workers = $env:KB_DIST_WORKERS
+if (-not $workers) { $workers = '4' }
+Info "节点=$nodeName 进程=$workers MySQL=$($map['KB_DB_HOST']) Redis=$($map['KB_DIST_REDIS_URL'])"
+
+# 3. 镜像
+& docker image inspect $map['KB_IMAGE'] 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    $tmpDir = $env:TEMP
+    if (-not $tmpDir) { $tmpDir = [IO.Path]::GetTempPath() }
+    $tar = Join-Path $tmpDir 'kb-worker.tar'
+    Info '首次加入：下载 Worker 镜像（约 47MB，请稍候）...'
+    try {
+        Invoke-WebRequest -Uri "$Seed/image" -OutFile $tar -UseBasicParsing -TimeoutSec 900
+    } catch {
+        Fail "镜像下载失败：$($_.Exception.Message)"
+    }
+    Info '加载镜像 ...'
+    & docker load -i $tar | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail 'docker load 失败' }
+    Remove-Item $tar -Force -ErrorAction SilentlyContinue
+} else {
+    Info '本地已有 Worker 镜像，跳过下载'
+}
+
+# 4. 启动容器
+& docker rm -f $Container 2>$null | Out-Null
+$runArgs = @(
+    'run', '-d', '--name', $Container, '--restart', 'unless-stopped',
+    '-e', "KB_DB_HOST=$($map['KB_DB_HOST'])",
+    '-e', "KB_DB_PORT=$($map['KB_DB_PORT'])",
+    '-e', "KB_DB_USER=$($map['KB_DB_USER'])",
+    '-e', "KB_DB_PASSWORD=$dbPass",
+    '-e', "KB_DB_NAME=$($map['KB_DB_NAME'])",
+    '-e', "KB_DIST_REDIS_URL=$($map['KB_DIST_REDIS_URL'])",
+    '-e', "KB_DIST_KAFKA_BROKERS=$($map['KB_DIST_KAFKA_BROKERS'])",
+    '-e', "KB_DIST_TOPIC=$($map['KB_DIST_TOPIC'])",
+    '-e', "KB_DIST_CONSUMER_GROUP=$($map['KB_DIST_CONSUMER_GROUP'])",
+    '-e', "KB_DIST_NODE_NAME=$nodeName",
+    '-e', "KB_DIST_WORKERS=$workers",
+    $map['KB_IMAGE']
+)
+Info '启动 Worker 容器 ...'
+& docker @runArgs | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail '容器启动失败，请执行 docker logs kb-order-worker 查看原因' }
+
+# 5. 确认存活
+Start-Sleep -Seconds 6
+$running = (& docker inspect -f '{{.State.Running}}' $Container 2>$null | Out-String).Trim()
+if ($running -ne 'true') {
+    Warn '容器未能保持运行，最近日志：'
+    & docker logs --tail 40 $Container 2>&1
+    Fail 'Worker 启动后退出。常见原因：A 的 MySQL 未放行、Redis/Kafka 不可达、口令错误。'
+}
+Info '容器运行中，最近日志：'
+& docker logs --tail 12 $Container 2>&1
+
+# 6. 注册节点
+$w = 4
+try { $w = [int]$workers } catch { $w = 4 }
+$body = @{ name = $nodeName; workers = $w; hostname = $env:COMPUTERNAME } | ConvertTo-Json -Compress
+try {
+    Invoke-RestMethod -Method Post -Uri "$Seed/nodes" -ContentType 'application/json; charset=utf-8' `
+        -Body ([Text.Encoding]::UTF8.GetBytes($body)) -UseBasicParsing | Out-Null
+    Info '节点已注册到种子服务'
+} catch {
+    Warn "节点注册失败（不影响 Worker 运行）：$($_.Exception.Message)"
+}
+
+Info '完成。实时日志：docker logs -f kb-order-worker'
+Info '停止本机计算：docker rm -f kb-order-worker'
+"""
+
+
+def _advertise_ip():
+    """未显式指定时，自动取本机 Tailscale 地址。"""
+    try:
+        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=5)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip().splitlines()[0]
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(
+            ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "ip", "-4"],
+            capture_output=True, text=True, timeout=5)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip().splitlines()[0]
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+class SeedContext:
+    def __init__(self, advertise, password, share_password, redis_url, kafka_brokers,
+                 mysql_host, allow_host):
+        self.advertise = advertise
+        self.password = password
+        self.share_password = share_password
+        self.redis_url = redis_url
+        self.kafka_brokers = kafka_brokers
+        self.mysql_host = mysql_host
+        self.allow_host = allow_host
+
+    def config(self):
+        return {
+            "mysql_host": self.mysql_host,
+            "mysql_port": 3306,
+            "mysql_user": DB_USER,
+            "mysql_db": "cs",
+            "redis_url": self.redis_url,
+            "kafka_brokers": self.kafka_brokers,
+            "topic": "poc.orders",
+            "consumer_group": "poc-order-workers",
+            "image": IMAGE_NAME,
+        }
+
+    def env_text(self):
+        cfg = self.config()
+        lines = [f"KB_DB_HOST={cfg['mysql_host']}",
+                 f"KB_DB_PORT={cfg['mysql_port']}",
+                 f"KB_DB_USER={cfg['mysql_user']}",
+                 f"KB_DB_NAME={cfg['mysql_db']}",
+                 f"KB_DIST_REDIS_URL={cfg['redis_url']}",
+                 f"KB_DIST_KAFKA_BROKERS={cfg['kafka_brokers']}",
+                 f"KB_DIST_TOPIC={cfg['topic']}",
+                 f"KB_DIST_CONSUMER_GROUP={cfg['consumer_group']}",
+                 f"KB_IMAGE={cfg['image']}"]
+        if self.share_password:
+            lines.append(f"KB_DB_PASSWORD={self.password}")
+        return "\n".join(lines) + "\n"
+
+
+def _make_handler(ctx):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            _log("HTTP " + (fmt % args))
+
+        def _send(self, code, body, ctype="application/json; charset=utf-8"):
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            elif isinstance(body, str):
+                body = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            with IMAGE_TAR.open("rb") as f:
-                shutil.copyfileobj(f, self.wfile)
-        elif path == "/nodes":
-            self._send(200, _load_state().get("nodes", {}))
-        else:
-            self._send(404, {"error": "not found"})
+            self.wfile.write(body)
 
-    def do_POST(self):
-        path = self.path.split("?", 1)[0]
-        if path == "/nodes":
+        def _script(self, text, bom=False):
+            # PowerShell 5.1 需要 BOM 才能正确识别 UTF-8 中文；sh 绝不能带 BOM
+            payload = text.encode("utf-8")
+            if bom:
+                payload = b"\xef\xbb\xbf" + payload
+            self._send(200, payload, ctype="text/plain; charset=utf-8")
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                self._send(200, {"ok": True, "role": "seed", "advertise": ctx.advertise})
+            elif path == "/config":
+                self._send(200, ctx.config())
+            elif path == "/env":
+                self._send(200, ctx.env_text(), ctype="text/plain; charset=utf-8")
+            elif path == "/join.sh":
+                self._script(JOIN_SH.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}"))
+            elif path == "/join.ps1":
+                self._script(JOIN_PS1.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}"), bom=True)
+            elif path == "/image":
+                if not IMAGE_TAR.exists():
+                    self._send(404, {"error": "镜像文件不存在，请先在 A 执行 seed 导出"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(IMAGE_TAR.stat().st_size))
+                self.end_headers()
+                with IMAGE_TAR.open("rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
+            elif path == "/nodes":
+                self._send(200, _load_state().get("nodes", {}))
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            if path != "/nodes":
+                self._send(404, {"error": "not found"})
+                return
             length = int(self.headers.get("Content-Length", "0"))
             try:
                 info = json.loads(self.rfile.read(length) or b"{}")
@@ -181,41 +511,81 @@ class _SeedHandler(http.server.BaseHTTPRequestHandler):
             info["ip"] = self.client_address[0]
             nodes[name] = info
             _save_state(state)
-            _log(f"节点 {name} 已注册（{info['ip']}）")
+            _log(f"节点 {name} 已注册（{info['ip']}，{info.get('workers', '?')} 进程）")
             self._send(200, {"ok": True, "name": name})
-        else:
-            self._send(404, {"error": "not found"})
+
+    return Handler
 
 
 def cmd_seed(args):
     if not _docker_ok():
         raise RuntimeError("seed 节点需要 docker 以构建 Worker 镜像")
-    _ensure_image()
-    # 导出镜像供 join 拉取
-    IMAGE_TAR.parent.mkdir(parents=True, exist_ok=True)
-    _run(["docker", "save", PUBLIC_CONFIG["image"], "-o", str(IMAGE_TAR)])
-    if args.db_password:
-        _create_mysql_account(args.db_password)
 
+    advertise = args.advertise or _advertise_ip()
+    mysql_host = args.mysql_host or advertise
     state = _load_state()
-    state["seed"] = args.advertise
+
+    # 口令：显式指定 > 复用上次生成 > 新生成
+    if args.db_password:
+        password = args.db_password
+        if state.get("db_password") and state["db_password"] != password:
+            _log("注意：口令已变更，已在运行的节点需要用新口令重新执行 join")
+    elif state.get("db_password"):
+        password = state["db_password"]
+        _log("复用上次生成的数据库口令（存于 集群状态.json，已 gitignore）")
+    else:
+        password = _gen_password()
+        _log("未指定 --db-password，已自动生成随机口令")
+
+    _ensure_image()
+    IMAGE_TAR.parent.mkdir(parents=True, exist_ok=True)
+    _log("导出 Worker 镜像供其他机器下载 ...")
+    _run(["docker", "save", IMAGE_NAME, "-o", str(IMAGE_TAR)])
+    _log(f"镜像已导出：{IMAGE_TAR.name}（{IMAGE_TAR.stat().st_size / 1048576:.1f} MB）")
+
+    _ensure_mysql_account(password, args.allow_host)
+    ok, err = _verify_mysql_account(password, mysql_host)
+    if ok:
+        _log(f"账号连通性验证通过（{DB_USER} -> {mysql_host}）")
+    else:
+        _log(f"警告：用 {DB_USER} 连 {mysql_host}:3306 失败：{err}")
+
+    ctx = SeedContext(
+        advertise=advertise, password=password, share_password=not args.no_share_password,
+        redis_url=args.redis_url, kafka_brokers=args.kafka_brokers,
+        mysql_host=mysql_host, allow_host=args.allow_host,
+    )
+
+    state["seed"] = advertise
+    state["db_password"] = password
+    state["allow_host"] = args.allow_host
     state["updated_at"] = int(time.time())
     _save_state(state)
 
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", SEED_PORT), _SeedHandler)
-    _log(f"种子服务已启动：http://{args.advertise}:{SEED_PORT}")
-    _log("对外提供 /config /image /nodes；仅用于 Tailnet 内部")
-    _log("按 Ctrl+C 停止")
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", SEED_PORT), _make_handler(ctx))
+    base = f"http://{advertise}:{SEED_PORT}"
+    print("", flush=True)
+    _log(f"种子服务已启动：{base}（Ctrl+C 停止，已加入的节点不受影响）")
+    print("\n========== 其他机器只需执行这一条命令 ==========", flush=True)
+    print(f"Windows PowerShell:\n  powershell -NoProfile -ExecutionPolicy Bypass -Command "
+          f"\"iwr -UseBasicParsing {base}/join.ps1 -OutFile $env:TEMP\\kb-join.ps1; & $env:TEMP\\kb-join.ps1\"",
+          flush=True)
+    print(f"macOS / Linux:\n  curl -fsSL {base}/join.sh | sh", flush=True)
+    print(f"查看节点：python 集群.py status --seed {advertise}", flush=True)
+    if ctx.share_password:
+        print("\n提示：/env 会下发数据库口令，仅供 Tailnet 内部使用；"
+              "如需更严格请用 --no-share-password 重启 seed。", flush=True)
+    print("==============================================\n", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        _log("种子服务已停止")
     finally:
         server.shutdown()
 
 
 # --------------------------------------------------------------------------
-# join：任意机器加入集群
+# join：任意机器加入（有 Python 时可用；无 Python 用 /join.ps1 或 /join.sh）
 # --------------------------------------------------------------------------
 
 def _http_get(url, timeout=15):
@@ -233,20 +603,32 @@ def _http_post(url, data):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _env_from_seed(base):
+    text = _http_get(base + "/env").decode("utf-8")
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
 def cmd_join(args):
     if not _docker_ok():
         raise RuntimeError("本机未找到 docker，无法加入计算集群")
     base = f"http://{args.seed}:{SEED_PORT}"
     _log(f"连接种子节点 {base}")
-    cfg = json.loads(_http_get(base + "/config").decode("utf-8"))
-    _log("已获取集群配置：" + ", ".join(f"{k}={v}" for k, v in cfg.items() if "password" not in k))
+    env = _env_from_seed(base)
+    for k in ("KB_IMAGE", "KB_DB_HOST", "KB_DIST_REDIS_URL"):
+        if k not in env:
+            raise RuntimeError(f"/env 返回异常，缺少 {k}")
+    _log(f"集群参数：MySQL={env['KB_DB_HOST']} Redis={env['KB_DIST_REDIS_URL']}")
 
-    # 下载镜像（若本地无）
-    r = _run(["docker", "image", "inspect", cfg["image"]], check=False, capture=True)
+    r = _run(["docker", "image", "inspect", env["KB_IMAGE"]], check=False, capture=True)
     if r.returncode != 0:
         tmp_tar = ROOT / ".集群_镜像下载.tar"
         _log("从种子节点下载 Worker 镜像（约 47MB）...")
-        with urllib.request.urlopen(base + "/image", timeout=300) as resp, tmp_tar.open("wb") as f:
+        with urllib.request.urlopen(base + "/image", timeout=600) as resp, tmp_tar.open("wb") as f:
             shutil.copyfileobj(resp, f)
         _run(["docker", "load", "-i", str(tmp_tar)])
         tmp_tar.unlink(missing_ok=True)
@@ -254,36 +636,40 @@ def cmd_join(args):
     else:
         _log("本地已有 Worker 镜像，跳过下载")
 
-    password = args.db_password or os.environ.get("KB_DB_PASSWORD", "")
+    password = args.db_password or os.environ.get("KB_DB_PASSWORD", "") or env.get("KB_DB_PASSWORD", "")
     if not password:
-        raise RuntimeError("请通过 --db-password 或 KB_DB_PASSWORD 提供数据库口令")
+        raise RuntimeError("缺少数据库口令：用 --db-password / KB_DB_PASSWORD 提供，"
+                           "或让 seed 不带 --no-share-password 运行")
 
-    # 停掉旧容器（幂等重入）
-    _run(["docker", "rm", "-f", CONTAINER], check=False)
-
-    env = [
-        "-e", f"KB_DB_HOST={cfg['mysql_host']}",
-        "-e", f"KB_DB_PORT={cfg['mysql_port']}",
-        "-e", f"KB_DB_USER={cfg['mysql_user']}",
+    _run(["docker", "rm", "-f", CONTAINER], check=False, capture=True)
+    run_env = [
+        "-e", f"KB_DB_HOST={env['KB_DB_HOST']}",
+        "-e", f"KB_DB_PORT={env.get('KB_DB_PORT', '3306')}",
+        "-e", f"KB_DB_USER={env.get('KB_DB_USER', DB_USER)}",
         "-e", f"KB_DB_PASSWORD={password}",
-        "-e", f"KB_DB_NAME={cfg['mysql_db']}",
-        "-e", f"KB_DIST_REDIS_URL={cfg['redis_url']}",
-        "-e", f"KB_DIST_KAFKA_BROKERS={cfg['kafka_brokers']}",
-        "-e", f"KB_DIST_TOPIC={cfg['topic']}",
-        "-e", f"KB_DIST_CONSUMER_GROUP={cfg['consumer_group']}",
+        "-e", f"KB_DB_NAME={env.get('KB_DB_NAME', 'cs')}",
+        "-e", f"KB_DIST_REDIS_URL={env['KB_DIST_REDIS_URL']}",
+        "-e", f"KB_DIST_KAFKA_BROKERS={env.get('KB_DIST_KAFKA_BROKERS', '')}",
+        "-e", f"KB_DIST_TOPIC={env.get('KB_DIST_TOPIC', 'poc.orders')}",
+        "-e", f"KB_DIST_CONSUMER_GROUP={env.get('KB_DIST_CONSUMER_GROUP', 'poc-order-workers')}",
         "-e", f"KB_DIST_NODE_NAME={args.name}",
         "-e", f"KB_DIST_WORKERS={args.workers}",
     ]
-    _run(["docker", "run", "-d", "--name", CONTAINER, "--network", "host",
-          "--restart", "unless-stopped", *env, cfg["image"]])
+    _run(["docker", "run", "-d", "--name", CONTAINER, "--restart", "unless-stopped",
+          *run_env, env["KB_IMAGE"]])
     _log(f"节点 {args.name} 的 Worker 已启动（{args.workers} 进程）")
 
+    time.sleep(6)
+    r = _run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
+             check=False, capture=True)
+    if r.stdout.strip() != "true":
+        logs = _run(["docker", "logs", "--tail", "30", CONTAINER], check=False, capture=True)
+        print(logs.stdout or logs.stderr)
+        raise RuntimeError("Worker 启动后退出，请检查上方日志")
+
     try:
-        _http_post(base + "/nodes", {
-            "name": args.name,
-            "workers": args.workers,
-            "hostname": socket.gethostname(),
-        })
+        _http_post(base + "/nodes", {"name": args.name, "workers": args.workers,
+                                     "hostname": socket.gethostname()})
         _log("节点已注册到种子")
     except Exception as exc:
         _log(f"警告：节点注册失败（不影响 Worker 运行）：{exc}")
@@ -293,7 +679,10 @@ def cmd_join(args):
 
 def cmd_status(args):
     base = f"http://{args.seed}:{SEED_PORT}"
-    nodes = json.loads(_http_get(base + "/nodes").decode("utf-8"))
+    try:
+        nodes = json.loads(_http_get(base + "/nodes").decode("utf-8"))
+    except Exception:
+        raise RuntimeError(f"连不上种子服务 {base}：请确认 A 上 seed 仍在运行、Tailscale 已连接")
     if not nodes:
         _log("暂无已注册节点")
         return
@@ -307,7 +696,7 @@ def cmd_status(args):
 def cmd_stop(args):
     if not _docker_ok():
         raise RuntimeError("未找到 docker")
-    _run(["docker", "rm", "-f", CONTAINER], check=False)
+    _run(["docker", "rm", "-f", CONTAINER], check=False, capture=True)
     _log("本机 Worker 已停止")
 
 
@@ -316,15 +705,22 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("seed", help="启动种子节点服务（A 运行一次）")
-    sp.add_argument("--advertise", default="100.120.133.27", help="对外公布的种子 IP")
-    sp.add_argument("--db-password", default="", help="用于创建 MySQL 计算账号的口令")
+    sp.add_argument("--advertise", default="", help="对外公布的种子 IP（默认自动取 Tailscale 地址）")
+    sp.add_argument("--db-password", default="", help="数据库口令；不填则自动生成并复用")
+    sp.add_argument("--mysql-host", default="", help="MySQL 对外地址，默认同 --advertise")
+    sp.add_argument("--allow-host", default=DEFAULT_ALLOW_HOST,
+                    help="MySQL 账号允许的来源网段，默认覆盖整个 Tailnet（100 网段）")
+    sp.add_argument("--redis-url", default="redis://100.101.145.17:6379/0", help="Redis 地址")
+    sp.add_argument("--kafka-brokers", default="100.101.145.17:9092", help="Kafka 地址")
+    sp.add_argument("--no-share-password", action="store_true",
+                    help="不通过 /env 下发口令（节点需自行设置 KB_DB_PASSWORD）")
     sp.set_defaults(func=cmd_seed)
 
-    sp = sub.add_parser("join", help="加入集群（任意机器运行）")
+    sp = sub.add_parser("join", help="加入集群（本机有 Python 时使用）")
     sp.add_argument("--seed", required=True, help="种子节点 IP")
-    sp.add_argument("--name", required=True, help="本节点名称，如 B / C / D")
-    sp.add_argument("--db-password", default="", help="数据库口令（或用 KB_DB_PASSWORD）")
-    sp.add_argument("--workers", type=int, default=4, help="Worker 进程数")
+    sp.add_argument("--name", default="", help="本节点名称，如 B / C / D（默认取主机名）")
+    sp.add_argument("--db-password", default="", help="数据库口令（可省略，由 seed 下发）")
+    sp.add_argument("--workers", type=int, default=4, help="Worker 进程数，默认 4")
     sp.set_defaults(func=cmd_join)
 
     sp = sub.add_parser("status", help="查看集群节点")
@@ -335,6 +731,8 @@ def main():
     sp.set_defaults(func=cmd_stop)
 
     args = p.parse_args()
+    if getattr(args, "name", None) == "":
+        args.name = socket.gethostname()
     try:
         args.func(args)
     except Exception as exc:
