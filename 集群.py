@@ -2,7 +2,8 @@
 """商城集群节点管理工具：让任意指定机器用一条命令加入订单计算集群。
 
 A（种子节点，一条命令）:
-    python3 集群.py          # macOS / Linux（系统只带 python3，没有 python）
+    ./集群 up                # macOS / Linux：后台常驻，关掉终端也不影响 B/C/D 加入
+    ./集群                   # 前台运行，Ctrl+C 停（调试时看实时日志用）
     python 集群.py           # Windows
 
     # 会问一句「一共部署几台电脑（含本机 A）」，然后自动完成：
@@ -21,6 +22,7 @@ A（种子节点，一条命令）:
 
 集群状态（库存/锁/订单状态/队列）全部在 A 的 Redis 上，B/C/D 只是算力，关机不影响集群。
 运维（把 python3 换成 python 即 Windows 写法）:
+    ./集群 up / down                              # 后台常驻启动 / 停止种子服务
     python3 集群.py status --seed 100.120.133.27   # 查看在线节点与还差几台
     python3 集群.py invite                         # 重新打印加入命令
     python3 集群.py middleware                     # 查看/启动 A 上的 Redis
@@ -34,6 +36,8 @@ A（种子节点，一条命令）:
     - 引导脚本负责：检查 Docker → 下载镜像 → docker load → 启动 Worker → 注册节点。
     - 每个 Worker 用同一消费组按分区分摊；Redis SET NX 抢占锁防重复落库。
     - 节点心跳写 Redis，status 通过 seed 查询已注册节点。
+    - up 用 subprocess 把 seed 放到独立会话（Windows 用 DETACHED_PROCESS），
+      输出写 集群日志.txt，PID 记在 集群状态.json，down 按 PID 停。
 
 安全:
     - 默认由 seed 生成随机数据库口令，随 /env 下发（仅 Tailnet 内可达）。
@@ -47,6 +51,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import string
 import subprocess
@@ -256,11 +261,18 @@ def _ask_count(default, total_machines=True):
 
 
 def _join_commands(advertise):
-    """返回 (Windows 命令, macOS/Linux 命令)。两条都指向 /i，短且可直接转发。"""
+    """返回 (Windows 命令, macOS/Linux 命令)。两条都指向 /i，短且可直接转发。
+
+    两条都只在下载成功后才执行脚本：A 没起服务时，curl 会直接报连不上，
+    而不是继续去执行一个不存在的文件（那会抛看不懂的 CommandNotFoundException）。
+    """
     base = f"http://{advertise}:{SEED_PORT}"
     win = (f'powershell -nop -ep bypass -c "curl.exe --noproxy * -fsSL {base}/i.ps1 '
-           f'-o $env:TEMP\\i.ps1;& $env:TEMP\\i.ps1"')
-    sh = f"curl --noproxy '*' -fsSL {base}/i | sh"
+           f'-o $env:TEMP\\i.ps1;$e=$LASTEXITCODE;'
+           f'if($e -eq 0){{& $env:TEMP\\i.ps1}}'
+           f'else{{echo \'[KB] cannot reach A:{SEED_PORT} - start the seed service on A '
+           f'first ({CMD}), then retry\'}}"')
+    sh = f"curl --noproxy '*' -fsSL {base}/i -o /tmp/kb-join.sh && sh /tmp/kb-join.sh"
     return win, sh
 
 
@@ -736,8 +748,9 @@ def _advertise_ip():
 
 class SeedContext:
     def __init__(self, advertise, password, share_password, redis_url, kafka_brokers,
-                 mysql_host, allow_host, backend="redis"):
+                 mysql_host, allow_host, backend="redis", expect=0):
         self.advertise = advertise
+        self.expect = int(expect or 0)
         self.password = password
         self.share_password = share_password
         self.redis_url = redis_url
@@ -829,7 +842,7 @@ def _make_handler(ctx):
                     shutil.copyfileobj(f, self.wfile)
             elif path == "/nodes":
                 st = _load_state()
-                self._send(200, {"expect": int(st.get("expect") or 0),
+                self._send(200, {"expect": int(st.get("expect") or ctx.expect or 0),
                                  "seed": st.get("seed") or ctx.advertise,
                                  "nodes": st.get("nodes", {}),
                                  "slots": st.get("slots", {})})
@@ -968,6 +981,7 @@ def cmd_seed(args):
         advertise=advertise, password=password, share_password=not args.no_share_password,
         redis_url=redis_url, kafka_brokers=kafka_brokers,
         mysql_host=mysql_host, allow_host=args.allow_host, backend=backend,
+        expect=total,
     )
 
     state["seed"] = advertise
@@ -979,7 +993,14 @@ def cmd_seed(args):
     state["updated_at"] = int(time.time())
     _save_state(state)
 
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", SEED_PORT), _make_handler(ctx))
+    try:
+        server = http.server.ThreadingHTTPServer(("0.0.0.0", SEED_PORT), _make_handler(ctx))
+    except OSError as exc:
+        if getattr(exc, "errno", None) in (48, 98, 10048):
+            raise RuntimeError(
+                f"端口 {SEED_PORT} 已被占用：可能已有种子服务在跑"
+                f"（{CMD} status 看一眼，或 {CMD} down 停掉后台服务）") from exc
+        raise
     base = f"http://{advertise}:{SEED_PORT}"
     _log(f"集群状态：Redis {redis_url}（在 A 上，B 关机不影响）")
     _log(f"种子服务已启动：{base}（Ctrl+C 停止，已加入的节点不受影响）")
@@ -993,6 +1014,94 @@ def cmd_seed(args):
         _log("种子服务已停止")
     finally:
         server.shutdown()
+
+
+# --------------------------------------------------------------------------
+# up / down：把种子服务放到后台常驻（关掉终端也不影响 B/C/D 加入）
+# --------------------------------------------------------------------------
+
+LOG_FILE = ROOT / "集群日志.txt"
+
+
+def _seed_alive(advertise, timeout=2):
+    try:
+        raw = json.loads(_http_get(f"http://{advertise}:{SEED_PORT}/health",
+                                   timeout=timeout).decode("utf-8"))
+        return bool(raw.get("ok"))
+    except Exception:
+        return False
+
+
+def _online_count(advertise, timeout=5):
+    """已注册节点数 + 种子 A 自己。连不上返回 None。"""
+    try:
+        raw = json.loads(_http_get(f"http://{advertise}:{SEED_PORT}/nodes",
+                                   timeout=timeout).decode("utf-8"))
+        nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
+        return len(nodes) + 1
+    except Exception:
+        return None
+
+
+def cmd_up(args):
+    state = _load_state()
+    advertise = args.advertise or state.get("seed") or _advertise_ip()
+    if _seed_alive(advertise):
+        _log(f"种子服务已在运行：http://{advertise}:{SEED_PORT}")
+        _print_invite(advertise, int(state.get("expect") or 2), _online_count(advertise))
+        return
+
+    total = args.nodes or _ask_count(int(state.get("expect") or 2))
+    total = max(1, min(int(total), 99))
+    argv = [sys.executable, str(ROOT / "集群.py"), "seed",
+            "--advertise", advertise, "--nodes", str(total)]
+    _log(f"后台启动种子服务（{total} 台），日志：{LOG_FILE.name}")
+    kw = {}
+    if os.name == "nt":
+        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：关掉 PowerShell 也不跟着退
+        kw["creationflags"] = 0x00000008 | 0x00000200
+    else:
+        kw["start_new_session"] = True
+    with LOG_FILE.open("ab") as lf:
+        lf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} up =====\n".encode("utf-8"))
+        lf.flush()
+        proc = subprocess.Popen(argv, cwd=str(ROOT), stdin=subprocess.DEVNULL,
+                                stdout=lf, stderr=lf, **kw)
+
+    state = _load_state()
+    state["seed_pid"] = proc.pid
+    state["expect"] = total
+    _save_state(state)
+
+    # 首次要导出 47MB 镜像，等够 3 分钟再判超时
+    for _ in range(90):
+        if _seed_alive(advertise, timeout=1):
+            _log(f"种子服务就绪：http://{advertise}:{SEED_PORT}（PID {proc.pid}，后台常驻）")
+            _print_invite(advertise, total)
+            return
+        if proc.poll() is not None:
+            raise RuntimeError(f"后台进程已退出（码 {proc.returncode}），看日志：{LOG_FILE.name}")
+        time.sleep(2)
+    raise RuntimeError(f"等待种子服务就绪超时，看日志：{LOG_FILE.name}")
+
+
+def cmd_down(args):
+    state = _load_state()
+    pid = int(state.get("seed_pid") or 0)
+    if not pid:
+        raise RuntimeError(f"没有记录后台种子服务的 PID；如果是在前台窗口启动的，"
+                           f"回那个窗口按 Ctrl+C")
+    try:
+        if os.name == "nt":
+            _run(["taskkill", "/PID", str(pid), "/F"], check=False, capture=True)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        _log(f"进程 {pid} 已经不在了，清掉记录")
+    else:
+        _log(f"已停止后台种子服务（PID {pid}）")
+    state.pop("seed_pid", None)
+    _save_state(state)
 
 
 # --------------------------------------------------------------------------
@@ -1265,11 +1374,12 @@ def cmd_doctor(args):
 
 
 def cmd_status(args):
-    base = f"http://{args.seed}:{SEED_PORT}"
+    seed = args.seed or _load_state().get("seed") or _advertise_ip()
+    base = f"http://{seed}:{SEED_PORT}"
     try:
         raw = json.loads(_http_get(base + "/nodes").decode("utf-8"))
     except Exception:
-        raise RuntimeError(f"连不上种子服务 {base}：请确认 A 上 seed 仍在运行、Tailscale 已连接")
+        raise RuntimeError(f"连不上种子服务 {base}：先在 A 上 {CMD} up（并确认 Tailscale 已连接）")
     # 兼容旧格式（直接返回节点字典）
     nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
     expect = raw.get("expect", 0) if isinstance(raw, dict) else 0
@@ -1279,7 +1389,7 @@ def cmd_status(args):
     else:
         _log(f"在线 {online + 1} 台（含种子 A）")
     _log(f"{'节点':<12} {'进程数':<8} {'来源IP':<16} {'注册时间'}")
-    _log(f"{'A(种子)':<12} {'-':<8} {args.seed:<16} -")
+    _log(f"{'A(种子)':<12} {'-':<8} {seed:<16} -")
     for name, info in sorted(nodes.items()):
         ts = info.get("joined_at") or 0
         stamp = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "-"
@@ -1299,14 +1409,10 @@ def cmd_invite(args):
         state["expect"] = total
         _save_state(state)
         _log(f"已记录：本次共 {total} 台（含本机 A）")
-    online = None
-    try:
-        raw = json.loads(_http_get(f"http://{advertise}:{SEED_PORT}/nodes", timeout=5).decode("utf-8"))
-        nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
-        online = len(nodes) + 1
-    except Exception:
-        _log(f"种子服务 http://{advertise}:{SEED_PORT} 当前不可达，"
-             f"命令仍可用，但需要先在 A 上运行 {CMD} seed")
+    online = _online_count(advertise)
+    if online is None:
+        _log(f"种子服务 http://{advertise}:{SEED_PORT} 当前不可达。"
+             f"命令先给你，但对方执行前得让 A 上的服务跑起来：{CMD} up")
     if online is not None and online > total:
         total = online
     _print_invite(advertise, total, online)
@@ -1376,6 +1482,14 @@ def main():
     sp.add_argument("--nodes", type=int, default=0, help="一共几台机器（含 A）")
     sp.set_defaults(func=cmd_invite)
 
+    sp = sub.add_parser("up", help="后台常驻种子服务（关掉终端也不影响其他机器加入）")
+    sp.add_argument("--advertise", default="", help="对外公布的种子 IP")
+    sp.add_argument("--nodes", type=int, default=0, help="一共几台机器（含 A）")
+    sp.set_defaults(func=cmd_up)
+
+    sp = sub.add_parser("down", help="停止后台常驻的种子服务")
+    sp.set_defaults(func=cmd_down)
+
     sp = sub.add_parser("join", help="加入集群（本机有 Python 时使用）")
     sp.add_argument("--seed", required=True, help="种子节点 IP")
     sp.add_argument("--name", default="", help="本节点名称，如 B / C / D（默认取主机名）")
@@ -1386,11 +1500,11 @@ def main():
     sp.set_defaults(func=cmd_join)
 
     sp = sub.add_parser("doctor", help="诊断本机到 Redis/MySQL 的连通性")
-    sp.add_argument("--seed", required=True, help="种子节点 IP")
+    sp.add_argument("--seed", default="", help="种子节点 IP（默认取 集群状态.json 里记录的）")
     sp.set_defaults(func=cmd_doctor)
 
     sp = sub.add_parser("status", help="查看集群节点")
-    sp.add_argument("--seed", required=True, help="种子节点 IP")
+    sp.add_argument("--seed", default="", help="种子节点 IP（默认取 集群状态.json 里记录的）")
     sp.set_defaults(func=cmd_status)
 
     sp = sub.add_parser("middleware", help="查看/启动 A 上的 Redis（集群状态存储）")
@@ -1401,7 +1515,7 @@ def main():
     sp.set_defaults(func=cmd_stop)
 
     argv = sys.argv[1:]
-    known = {"seed", "invite", "join", "doctor", "status", "middleware", "stop"}
+    known = {"seed", "invite", "up", "down", "join", "doctor", "status", "middleware", "stop"}
     if argv and argv[0] not in known and argv[0] not in ("-h", "--help"):
         # 不带子命令 = 一条命令完成部署（Homebrew 式），其余参数透传给 seed
         argv = ["seed"] + argv
