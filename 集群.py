@@ -2,12 +2,13 @@
 """商城集群节点管理工具：让任意指定机器用一条命令加入订单计算集群。
 
 A（种子节点，一条命令）:
-    python 集群.py
+    python3 集群.py          # macOS / Linux（系统只带 python3，没有 python）
+    python 集群.py           # Windows
 
     # 会问一句「一共部署几台电脑（含本机 A）」，然后自动完成：
     # 构建/导出 Worker 镜像、创建 MySQL 账号、启动 8899 服务，
     # 并在终端打印其他机器要执行的那一条命令。
-    # 不想交互：python 集群.py seed --nodes 3
+    # 不想交互：python3 集群.py seed --nodes 3
 
 任意机器（B / C / D ...），粘贴 A 打印的那一条，每台完全相同：
     Windows PowerShell:
@@ -19,12 +20,12 @@ A（种子节点，一条命令）:
     # 节点名由 A 按到达顺序分配（B、C、D…），同一台机器重跑拿回原名。
 
 集群状态（库存/锁/订单状态/队列）全部在 A 的 Redis 上，B/C/D 只是算力，关机不影响集群。
-运维:
-    python 集群.py status --seed 100.120.133.27   # 查看在线节点与还差几台
-    python 集群.py invite                         # 重新打印加入命令
-    python 集群.py middleware                     # 查看/启动 A 上的 Redis
-    python 集群.py doctor --seed 100.120.133.27   # 诊断到 Redis/MySQL 的连通性
-    python 集群.py stop                            # 停止本机 Worker
+运维（把 python3 换成 python 即 Windows 写法）:
+    python3 集群.py status --seed 100.120.133.27   # 查看在线节点与还差几台
+    python3 集群.py invite                         # 重新打印加入命令
+    python3 集群.py middleware                     # 查看/启动 A 上的 Redis
+    python3 集群.py doctor --seed 100.120.133.27   # 诊断到 Redis/MySQL 的连通性
+    python3 集群.py stop                           # 停止本机 Worker
 
 原理:
     - seed 是纯 HTTP 服务（标准库实现，无第三方依赖），端口 8899。
@@ -57,6 +58,12 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+# 提示文案里用用户实际在用的解释器名：macOS 只带 python3，写 python 会 command not found
+PY = os.path.basename(sys.executable or "") or "python3"
+if PY.lower().endswith(".exe"):
+    PY = PY[:-4]
+# 端上提示用的最短可用命令：Windows 没有 ./集群，只能走解释器
+CMD = "python 集群.py" if sys.platform.startswith("win") else "./集群"
 STATE_FILE = ROOT / "集群状态.json"
 IMAGE_TAR = ROOT / "B节点计算交付包" / "Worker镜像.tar"
 SEED_PORT = int(os.environ.get("KB_CLUSTER_PORT", "8899"))
@@ -873,7 +880,7 @@ def _print_invite(advertise, total, online=None):
     print("", flush=True)
     if others == 0:
         print("========== 本次只部署本机 A，不需要发给别的电脑 ==========", flush=True)
-        print("以后要加机器：python 集群.py invite", flush=True)
+        print(f"以后要加机器：{CMD} invite", flush=True)
         print("==========================================================", flush=True)
         return
     head = f"========== 另外 {others} 台，每台执行一次（命令完全相同）=========="
@@ -884,7 +891,7 @@ def _print_invite(advertise, total, online=None):
     if online is not None:
         print(f"当前在线 {online} / 预期 {total} 台（含 A）", flush=True)
     print("节点名由 A 按到达顺序自动分配（B、C、D…），对方不用填 IP、口令或名字。", flush=True)
-    print("查看进度：python 集群.py status", flush=True)
+    print(f"查看进度：{CMD} status", flush=True)
     print("=" * 60, flush=True)
     print("", flush=True)
 
@@ -903,7 +910,7 @@ def cmd_seed(args):
     if total > 1:
         _log(f"本次计划 {total} 台（含本机 A），稍后给出另外 {total - 1} 台要执行的命令")
     else:
-        _log("本次只部署本机 A（之后可用 python 集群.py invite 再拉机器）")
+        _log(f"本次只部署本机 A（之后可用 {CMD} invite 再拉机器）")
 
     # 口令：显式指定 > 复用上次生成 > 新生成
     if args.db_password:
@@ -1278,7 +1285,7 @@ def cmd_status(args):
         stamp = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "-"
         _log(f"{name:<12} {str(info.get('workers', '-')):<8} {info.get('ip', '-'):<16} {stamp}")
     if expect and online + 1 < expect:
-        _log(f"还差 {expect - online - 1} 台：把 python 集群.py invite 给出的命令发给它执行即可")
+        _log(f"还差 {expect - online - 1} 台：把 {CMD} invite 给出的命令发给它执行即可")
 
 
 def cmd_invite(args):
@@ -1299,7 +1306,7 @@ def cmd_invite(args):
         online = len(nodes) + 1
     except Exception:
         _log(f"种子服务 http://{advertise}:{SEED_PORT} 当前不可达，"
-             f"命令仍可用，但需要先在 A 上运行 python 集群.py seed")
+             f"命令仍可用，但需要先在 A 上运行 {CMD} seed")
     if online is not None and online > total:
         total = online
     _print_invite(advertise, total, online)

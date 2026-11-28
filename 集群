@@ -1,0 +1,14 @@
+#!/bin/sh
+# 集群入口：等价于 python3 集群.py，自动挑本机可用的解释器。
+#   ./集群                （推荐，最短）
+#   sh 集群               （外置盘丢了执行位时用这个）
+#   python3 集群.py       （等价写法）
+set -e
+cd "$(dirname "$0")" || exit 1
+for p in python3 python py; do
+    if command -v "$p" >/dev/null 2>&1; then
+        exec "$p" 集群.py "$@"
+    fi
+done
+echo "[集群] 未找到 Python 3。装一个再来：https://www.python.org/downloads/" >&2
+exit 1
