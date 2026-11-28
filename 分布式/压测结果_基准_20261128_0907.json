@@ -1,0 +1,24 @@
+{
+  "at": "2026-11-28 09:07:14",
+  "target": 50,
+  "accepted": 50,
+  "rejected": 0,
+  "done": 50,
+  "failed": 0,
+  "timeout": 0,
+  "submit_seconds": 2.447,
+  "accept_qps": 20.43,
+  "submit_latency_ms": {
+    "p50": 696.66,
+    "p95": 1629.69,
+    "p99": 1813.96
+  },
+  "end_to_end_ms": {
+    "p50": 1029.84,
+    "p95": 2515.55,
+    "p99": 2652.6
+  },
+  "db_order_delta": 50,
+  "reject_samples": [],
+  "failed_samples": []
+}

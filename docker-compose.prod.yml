@@ -67,6 +67,38 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
     networks: [internal]
 
+  # 每天定时备份：调度放在容器里，因为 macOS 的 cron 默认没有外置盘权限，
+  # 而 Docker 守护进程有（bind mount 由它读取）。产物与 工具/备份.sh 完全一致。
+  backup:
+    image: mysql:8.0
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-cs}
+      KB_BACKUP_AT: ${KB_BACKUP_AT:-03:30}
+      KB_BACKUP_KEEP: ${KB_BACKUP_KEEP:-7}
+      TZ: Asia/Shanghai
+    volumes:
+      - ./:/src:ro
+      - ./备份:/backup
+      - ./工具/备份容器内.sh:/backup.sh:ro
+      - /etc/localtime:/etc/localtime:ro
+    entrypoint: ["/bin/sh", "-c"]
+    # 每 20 秒看一眼时间，到点且今天还没跑过才执行（.last_run 防重复）
+    command:
+      - |
+        while :; do
+          now=$$(date +%H:%M); today=$$(date +%%F)
+          if [ "$$now" = "$$KB_BACKUP_AT" ] && [ "$$(cat /backup/.last_run 2>/dev/null)" != "$$today" ]; then
+            if sh /backup.sh; then echo "$$today" > /backup/.last_run; fi
+          fi
+          sleep 20
+        done
+    networks: [internal]
+
   app:
     build:
       context: .
