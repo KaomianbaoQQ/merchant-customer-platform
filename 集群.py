@@ -16,17 +16,19 @@ A（种子节点，一条命令）:
 
 任意机器（B / C / D ...），粘贴 A 打印的那一段，每台完全相同：
     Windows（PowerShell 蓝色窗口，整段粘贴）:
-        $h='100.120.133.27'; $p=8899; $ok=$false
-        $probe={ try { $c=New-Object Net.Sockets.TcpClient; $r=$c.ConnectAsync($h,$p).Wait(2500); $c.Close(); $r } catch { $false } }
-        $ok = & $probe
-        if (-not $ok) { ...定位 tailscale.exe、打印 tailscale status、启动并重试... }
-        if ($ok) { 下载 /i.ps1 并执行 } else { 打印三条结论，绝不执行不存在的文件 }
+        $Hosts='10.86.81.2,100.120.133.27'.Split(','); $p=8899; $h=$null
+        $probe={ param($x) ... TcpClient.ConnectAsync($x,$p).Wait(2500) ... }
+        foreach ($x in $Hosts) { if (& $probe $x) { $h=$x; break } }   # 局域网优先
+        if (-not $h) { ...打印 tailscale status、启动并重试 30 秒... }
+        if ($h) { 下载 /i.ps1 并执行 } else { 打印结论，绝不执行不存在的文件 }
     macOS / Linux:
-        curl --noproxy '*' -fsSL --connect-timeout 5 http://100.120.133.27:8899/i -o /tmp/kb-join.sh && sh /tmp/kb-join.sh
+        (curl ... H1/i || curl ... H2/i) && sh /tmp/kb-join.sh
 
-    # 关键：探测与自愈内联在粘贴的文本里，不依赖下载。
-    # 早期版本先下载 /i.ps1 再执行、自愈写在脚本里，网络断了就下载不到脚本，
-    # 自愈永远没机会跑，最后还去执行不存在的文件报 CommandNotFoundException。
+    # 关键一：探测与自愈内联在粘贴的文本里，不依赖下载。
+    #   早期版本先下载 /i.ps1 再执行、自愈写在脚本里，网络断了就下载不到脚本，
+    #   自愈永远没机会跑，最后还去执行不存在的文件报 CommandNotFoundException。
+    # 关键二：多地址。局域网优先 → 同一 Wi-Fi 下不需要 Tailscale、不需要任何账号；
+    #   /env 再按请求来源下发对应的 Redis/MySQL 地址，避免「8899 通、3306 不通」。
     # 全 ASCII、不用 && / || / 三元，兼容 PowerShell 5.1，只给一种 Windows 写法。
     # 不用装 Python、不用先传文件、不用手填口令或节点名：
     # 节点名由 A 按到达顺序分配（B、C、D…），同一台机器重跑拿回原名。
@@ -408,25 +410,29 @@ def _is_tailnet_ip(ip):
 
 
 def _tailnet_peers():
-    """解析 tailscale status，返回 [(ip, host, os, state)]；没有 tailscale 时返回 []。
+    """返回 [(ip, host, os, online_bool)]；没有 tailscale 时返回 []。
 
-    用于 status：区分「对方没连 Tailscale」和「连上了但还没加入集群」，
-    这两种情况的处理方式完全不同。
+    走 `tailscale status --json` 而不是文本输出：文本里的 "offline" 是缓存快照，
+    对端刚恢复时会继续显示离线，会让人误判成「B 没联网」，进而白折腾。
     """
     exe = _which("tailscale")
     if not exe:
         return []
     try:
-        r = subprocess.run([exe, "status"], capture_output=True, text=True, timeout=10)
-        out = (r.stdout or "") + (r.stderr or "")
+        r = subprocess.run([exe, "status", "--json"], capture_output=True,
+                           text=True, timeout=10)
+        data = json.loads(r.stdout or "{}")
     except Exception:
         return []
     peers = []
-    for line in out.splitlines():
-        f = line.split()
-        if len(f) < 5 or not _is_tailnet_ip(f[0]):
+    for _k, v in (data.get("Peer") or {}).items():
+        ips = v.get("TailscaleIPs") or []
+        ip = next((x for x in ips if _is_tailnet_ip(x)), "")
+        if not ip:
             continue
-        peers.append((f[0], f[1], f[3], " ".join(f[4:])))
+        peers.append((ip, str(v.get("HostName") or ip), str(v.get("OS") or ""),
+                      bool(v.get("Online"))))
+    peers.sort(key=lambda x: x[0])
     return peers
 
 
@@ -537,15 +543,40 @@ def _ensure_runtime(need_docker=True, need_tailscale=True):
         _ensure_tailscale()
 
 
+_STATE_MEM = {}
+_STATE_WARNED = False
+
+
 def _load_state():
+    """读状态文件；读不到就退回进程内副本。
+
+    种子服务是长跑进程，状态写失败（只读磁盘、权限、沙箱包装器等）时
+    不能因此让 /slot、/nodes 抛异常——那会让节点注册直接「Empty reply」。
+    """
     try:
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        return dict(_STATE_MEM)
 
 
 def _save_state(data):
-    STATE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    """原子写状态文件；失败只告警一次，进程内副本仍然生效。"""
+    global _STATE_WARNED
+    _STATE_MEM.clear()
+    _STATE_MEM.update(data)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+    except Exception as exc:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+        if not _STATE_WARNED:
+            _STATE_WARNED = True
+            _log(f"警告：集群状态写入失败（{exc.__class__.__name__}: {exc}）；"
+                 f"本次运行改用内存状态，status 仍可用，重启后会丢失节点列表")
 
 
 def _gen_password(length=20):
@@ -602,56 +633,63 @@ def _ask_count(default, total_machines=True):
         print("  请输入 1-99 之间的数字，或直接回车用默认值。", flush=True)
 
 
-def _join_commands(advertise):
+def _join_commands(advertise, hosts=None):
     """返回 (Windows 自包含块, macOS/Linux 一行)。
 
-    Windows 块的关键点：**探测与自愈必须内联在要粘贴的文本里**。
-    早期版本是先 curl 下载 /i.ps1 再执行，自愈逻辑写在脚本里——但网络断了
-    就下载不到脚本，自愈永远没机会跑，最后还去执行一个不存在的文件，
-    报 `The term ... is not recognized`（CommandNotFoundException）。
+    两个关键设计：
 
-    现在这块只依赖 Windows 自带的 PowerShell 5.1：
-      1. 3 秒 TCP 探测 A:8899；
-      2. 不通则定位 tailscale.exe、打印它自己的 status（能直接看出
-         Logged out / offline），再启动客户端并每 2 秒重试，最多 30 秒；
-      3. 通了才 curl 下载 /i.ps1，且校验退出码与文件存在；
-      4. 仍不通只打印三条结论，绝不执行不存在的文件。
+    1. **探测与自愈内联在要粘贴的文本里。** 早期版本先 curl 下载 /i.ps1 再执行，
+       自愈写在脚本里——网络断了就下载不到脚本，自愈永远没机会跑，最后还去执行
+       不存在的文件，报 `The term ... is not recognized`。
+    2. **多地址探测。** A 同时可能有局域网地址和 Tailscale 地址，这段命令挨个试，
+       谁通就用谁。局域网优先，所以同 Wi-Fi 下**不需要 Tailscale、不需要登录任何账号**。
 
-    全部 ASCII，避免 GBK 控制台下中文乱码；不用 && / || / 三元，
-    兼容 PowerShell 5.1。只输出这一种 Windows 写法，避免两种语法被一起粘进去。
+    Windows 块只依赖系统自带 PowerShell 5.1：全 ASCII、不用 && / || / 三元，
+    只输出这一种写法，避免两种语法被一起粘进去。
     """
-    base = f"http://{advertise}:{SEED_PORT}"
+    hosts = list(hosts or _candidate_hosts(advertise))
+    if not hosts:
+        hosts = [advertise]
+    base = f"http://{hosts[0]}:{SEED_PORT}"
     win = "\n".join([
-        f"$h='{advertise}'; $p={SEED_PORT}",
-        "$probe={ try { $c=New-Object Net.Sockets.TcpClient; "
-        "$r=$c.ConnectAsync($h,$p).Wait(2500); $c.Close(); $r } catch { $false } }",
-        "$ok = & $probe",
-        "if (-not $ok) {",
-        "  Write-Host '[KB] A:8899 unreachable - checking Tailscale on this PC ...' -ForegroundColor Yellow",
+        f"$Hosts='{','.join(hosts)}'.Split(','); $p={SEED_PORT}",
+        "$probe={ param($x) try { $c=New-Object Net.Sockets.TcpClient; "
+        "$r=$c.ConnectAsync($x,$p).Wait(2500); $c.Close(); $r } catch { $false } }",
+        "$h=$null",
+        "foreach ($x in $Hosts) { if (& $probe $x) { $h=$x; break } }",
+        "if (-not $h) {",
+        "  Write-Host \"[KB] A not reachable on: $($Hosts -join ', ') - starting Tailscale ...\" -ForegroundColor Yellow",
         '  $ts=@("$env:ProgramFiles\\Tailscale\\tailscale.exe",'
         '"${env:ProgramFiles(x86)}\\Tailscale\\tailscale.exe",'
         '"$env:LOCALAPPDATA\\Tailscale\\tailscale.exe") | '
         'Where-Object { Test-Path $_ } | Select-Object -First 1',
-        "  if (-not $ts) { Write-Host '[KB] Tailscale not installed here - install it and sign in with the same account as A' -ForegroundColor Red }",
-        "  else { & $ts status; $ipn=Join-Path (Split-Path $ts) 'tailscale-ipn.exe'; "
+        "  if ($ts) { & $ts status; $ipn=Join-Path (Split-Path $ts) 'tailscale-ipn.exe'; "
         "if (Test-Path $ipn) { Start-Process $ipn -ErrorAction SilentlyContinue } }",
-        "  for ($i=0; $i -lt 15 -and -not $ok; $i++) { Start-Sleep 2; $ok = & $probe }",
-        "  if ($ok) { Write-Host '[KB] network is back, continuing ...' -ForegroundColor Green }",
+        "  for ($i=0; $i -lt 15 -and -not $h; $i++) { Start-Sleep 2; "
+        "foreach ($x in $Hosts) { if (& $probe $x) { $h=$x; break } } }",
         "}",
-        "if ($ok) {",
-        f'  curl.exe --noproxy * -fsSL --connect-timeout 10 "http://$h`:$p/i.ps1" -o "$env:TEMP\\kb-join.ps1"',
+        "if ($h) {",
+        '  Write-Host "[KB] using A at $h" -ForegroundColor DarkGray',
+        '  curl.exe --noproxy * -fsSL --connect-timeout 10 "http://$h`:$p/i.ps1" -o "$env:TEMP\\kb-join.ps1"',
         '  if ($LASTEXITCODE -eq 0) { powershell -nop -ep bypass -File "$env:TEMP\\kb-join.ps1" }',
         "  else { Write-Host '[KB] download failed - run this block again' -ForegroundColor Yellow }",
         "} else {",
-        '  Write-Host "[KB] cannot reach A ($h`:$p) from this PC:" -ForegroundColor Red',
-        "  Write-Host '  1) Tailscale on this PC must be Connected (Logged out = sign in first)'",
-        "  Write-Host '  2) VPN/proxy TUN on? add 100.64.0.0/10 to its direct list'",
-        "  Write-Host '  3) this PC asleep or shut down? wake it (A sees it offline)'",
-        "  Write-Host '  4) A must be awake and the cluster service running'",
+        '  Write-Host "[KB] cannot reach A on $($Hosts -join ', ') :" -ForegroundColor Red',
+        "  Write-Host '  1) same Wi-Fi as A? check both are on the same router/network'",
+        "  Write-Host '  2) remote? Tailscale must be Connected on this PC (Logged out = sign in)'",
+        "  Write-Host '  3) VPN/proxy TUN on? add 100.64.0.0/10 and the LAN subnet to its direct list'",
+        "  Write-Host '  4) this PC asleep or shut down? wake it'",
+        "  Write-Host '  5) A must be awake and the cluster service running'",
         "}",
     ])
-    sh = (f"curl --noproxy '*' -fsSL --connect-timeout 5 {base}/i "
-          f"-o /tmp/kb-join.sh && sh /tmp/kb-join.sh")
+    if len(hosts) == 1:
+        sh = (f"curl --noproxy '*' -fsSL --connect-timeout 4 {base}/i "
+              f"-o /tmp/kb-join.sh && sh /tmp/kb-join.sh")
+    else:
+        tries = " || ".join(
+            f"curl --noproxy '*' -fsSL --connect-timeout 3 http://{h}:{SEED_PORT}/i -o /tmp/kb-join.sh"
+            for h in hosts)
+        sh = f"({tries}) && sh /tmp/kb-join.sh"
     return win, sh
 
 
@@ -670,20 +708,32 @@ def _mysql_exec(sql_text):
     return r
 
 
-def _ensure_mysql_account(password, allow_host):
-    """幂等创建/更新计算节点用的 MySQL 账号（按来源网段授权，支持任意机器加入）。"""
-    grants = "\n".join(
-        f"GRANT {GRANT_PRIVS} ON cs.`{t}` TO '{DB_USER}'@'{allow_host}';"
-        for t in GRANT_TABLES
-    )
-    sql = f"""-- 由 集群.py seed 自动生成
-CREATE USER IF NOT EXISTS '{DB_USER}'@'{allow_host}' IDENTIFIED BY '{password}';
-ALTER USER '{DB_USER}'@'{allow_host}' IDENTIFIED BY '{password}';
-{grants}
-FLUSH PRIVILEGES;
-"""
+def _ensure_mysql_account(password, allow_hosts):
+    """幂等创建/更新计算节点用的 MySQL 账号（按来源网段授权，支持任意机器加入）。
+
+    allow_hosts 可以是单个网段（旧写法）或列表：局域网直连需要额外一条
+    `10.86.81.%` 之类的授权，否则 8899 通了、3306 会报 Access denied。
+    """
+    if isinstance(allow_hosts, str):
+        allow_hosts = [allow_hosts]
+    hosts = []
+    for h in allow_hosts:
+        h = (h or "").strip()
+        if h and h not in hosts:
+            hosts.append(h)
+    chunks = []
+    for host in hosts:
+        grants = "\n".join(
+            f"GRANT {GRANT_PRIVS} ON cs.`{t}` TO '{DB_USER}'@'{host}';"
+            for t in GRANT_TABLES
+        )
+        chunks.append(
+            f"CREATE USER IF NOT EXISTS '{DB_USER}'@'{host}' IDENTIFIED BY '{password}';\n"
+            f"ALTER USER '{DB_USER}'@'{host}' IDENTIFIED BY '{password}';\n{grants}")
+    sql = "-- 由 集群.py seed 自动生成\n" + "\n".join(chunks) + "\nFLUSH PRIVILEGES;\n"
     _mysql_exec(sql)
-    _log(f"MySQL 计算账号已就绪：{DB_USER}@{allow_host}")
+    for host in hosts:
+        _log(f"MySQL 计算账号已就绪：{DB_USER}@{host}")
 
 
 def _verify_mysql_account(password, host):
@@ -813,10 +863,29 @@ def _ensure_image():
 JOIN_SH = r"""#!/bin/sh
 # 商城计算节点一键加入脚本（由 A 的 seed 服务动态生成，无需手工修改）
 set -eu
-SEED='__SEED__'
+HOSTS='__HOSTS__'
+PORT=8899
 CONTAINER='kb-order-worker'
 say() { printf '[集群] %s\n' "$*"; }
 die() { printf '[集群] 失败：%s\n' "$*" >&2; exit 1; }
+
+# A 可能有多个地址（局域网 / Tailscale），挨个探测，用第一个通的。
+# 这样既不需要 Tailscale 账号登录，也不需要对方知道 A 在哪个网段。
+probe_http() {
+  if command -v curl >/dev/null 2>&1; then
+    curl --noproxy '*' -fsS -m 3 "$1/health" >/dev/null 2>&1
+  else
+    wget -q -T 3 -O /dev/null "$1/health" >/dev/null 2>&1
+  fi
+}
+SEED=''
+for H in $HOSTS; do
+  if probe_http "http://$H:$PORT"; then
+    SEED="http://$H:$PORT"; say "找到种子节点：$SEED"; break
+  fi
+  say "  $H 不通，换下一个"
+done
+[ -n "$SEED" ] || die "A 的地址都不通（$HOSTS）。确认 A 上 seed 在跑，且两台机器在同一 Wi-Fi 或同一 Tailnet。"
 
 say "本机加入计算集群，种子节点 $SEED"
 say "系统：$(uname -s 2>/dev/null || echo unknown) $(uname -m 2>/dev/null || echo '')"
@@ -837,9 +906,9 @@ $RT info >/dev/null 2>&1 || die "$RT 未运行，请先启动（Linux: sudo syst
 
 ENVFILE=$(mktemp)
 if command -v curl >/dev/null 2>&1; then
-  curl --noproxy '*' -fsS "$SEED/env" -o "$ENVFILE" || die "连不上种子节点（检查 Tailscale 与 A 上的 seed 是否在运行）"
+  curl --noproxy '*' -fsS "$SEED/env" -o "$ENVFILE" || die "连不上种子节点（确认 A 上 seed 仍在运行、网络没有中断）"
 else
-  wget -qO "$ENVFILE" "$SEED/env" || die "连不上种子节点（检查 Tailscale 与 A 上的 seed 是否在运行）"
+  wget -qO "$ENVFILE" "$SEED/env" || die "连不上种子节点（确认 A 上 seed 仍在运行、网络没有中断）"
 fi
 get() { sed -n "s/^$1=//p" "$ENVFILE" | head -n 1 | tr -d '\r'; }
 IMAGE=$(get KB_IMAGE)
@@ -954,7 +1023,8 @@ say "停止本机计算：$RT rm -f kb-order-worker"
 JOIN_PS1 = r"""# 商城计算节点一键加入脚本（由 A 的 seed 服务动态生成）
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$Seed = '__SEED__'
+$Hosts = '__HOSTS__'.Split(',')
+$Seed = ''
 $Container = 'kb-order-worker'
 
 # 集群通信走 Tailnet，必须绕开系统代理/梯子（梯子不认识 100.x 地址）
@@ -967,6 +1037,19 @@ try { [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy 
 function Info([string]$m) { Write-Host "[集群] $m" -ForegroundColor Cyan }
 function Warn([string]$m) { Write-Host "[集群] $m" -ForegroundColor Yellow }
 function Fail([string]$m) { Write-Host "[集群] 失败：$m" -ForegroundColor Red; exit 1 }
+
+# A 可能有多个地址（局域网 / Tailscale），挨个探测，用第一个通的。
+$found = $false
+foreach ($h in $Hosts) {
+    try {
+        $c = New-Object Net.Sockets.TcpClient
+        $okp = $c.ConnectAsync($h, 8899).Wait(2500)
+        $c.Close()
+        if ($okp) { $Seed = "http://$h`:8899"; $found = $true; Info "找到种子节点：$Seed"; break }
+    } catch { }
+    Info "  $h 不通，换下一个"
+}
+if (-not $found) { $Seed = '__SEED__'; Warn "A 的地址都不通（$($Hosts -join ', ')），按 $Seed 继续尝试" }
 
 Info "本机加入计算集群，种子节点 $Seed"
 
@@ -1186,9 +1269,69 @@ def _advertise_ip():
         return "127.0.0.1"
 
 
+def _lan_ip():
+    """本机局域网地址（默认路由那块网卡）。不依赖 Tailscale。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))          # 只选路由，不发包
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return ""
+
+
+def _tailnet_ip():
+    """Tailscale 地址；没装/没登录返回空串。"""
+    for cmd in (["tailscale", "ip", "-4"],
+                ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "ip", "-4"]):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            if out.returncode == 0 and out.stdout.strip():
+                ip = out.stdout.strip().splitlines()[0].strip()
+                if ip:
+                    return ip
+        except Exception:
+            continue
+    return ""
+
+
+def _is_private_ip(ip):
+    try:
+        a, b = [int(x) for x in ip.split(".")[:2]]
+    except Exception:
+        return False
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+
+def _candidate_hosts(advertise=""):
+    """节点可以拿来连 A 的地址，顺序即探测顺序。
+
+    局域网排第一：同一 Wi-Fi 下不需要 Tailscale，也就不需要任何账号登录。
+    advertise（默认是 Tailscale 地址）其次，最后再用 tailnet 地址兜底。
+    """
+    hosts = []
+    for h in (_lan_ip(), (advertise or "").strip(), _tailnet_ip()):
+        if h and h not in hosts:
+            hosts.append(h)
+    return hosts
+
+
+def _lan_grant_hosts(hosts):
+    """把局域网地址折算成 MySQL 授权用的来源网段（如 10.86.81.%）。"""
+    out = []
+    for h in hosts:
+        if _is_private_ip(h) and not h.startswith("100."):
+            out.append(".".join(h.split(".")[:3]) + ".%")
+    return out
+
+
 class SeedContext:
     def __init__(self, advertise, password, share_password, redis_url, kafka_brokers,
-                 mysql_host, allow_host, backend="redis", expect=0):
+                 mysql_host, allow_host, backend="redis", expect=0,
+                 hosts=None, redis_local=False):
         self.advertise = advertise
         self.expect = int(expect or 0)
         self.password = password
@@ -1198,14 +1341,29 @@ class SeedContext:
         self.mysql_host = mysql_host
         self.allow_host = allow_host
         self.backend = backend
+        self.hosts = list(hosts or [mysql_host])
+        # Redis 跑在 A 本机时，给每个节点下发「它自己连得通的那个地址」，
+        # 而不是固定一个 Tailscale 地址——这样没有 Tailscale 也能跑。
+        self.redis_local = bool(redis_local)
 
-    def config(self):
+    def resolved_host(self, host=""):
+        """把请求来源的 Host 头折算成节点该用的 A 地址。"""
+        host = (host or "").strip().strip("[]")
+        if not host or host in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
+            return self.mysql_host
+        return host
+
+    def config(self, host=""):
+        host = self.resolved_host(host)
+        redis_url = self.redis_url
+        if self.redis_local:
+            redis_url = f"redis://{host}:{REDIS_PORT}/0"
         return {
-            "mysql_host": self.mysql_host,
+            "mysql_host": host,
             "mysql_port": 3306,
             "mysql_user": DB_USER,
             "mysql_db": "cs",
-            "redis_url": self.redis_url,
+            "redis_url": redis_url,
             "backend": self.backend,
             "kafka_brokers": self.kafka_brokers,
             "topic": "poc.orders",
@@ -1213,8 +1371,8 @@ class SeedContext:
             "image": IMAGE_NAME,
         }
 
-    def env_text(self):
-        cfg = self.config()
+    def env_text(self, host=""):
+        cfg = self.config(host)
         lines = [f"KB_DB_HOST={cfg['mysql_host']}",
                  f"KB_DB_PORT={cfg['mysql_port']}",
                  f"KB_DB_USER={cfg['mysql_user']}",
@@ -1256,22 +1414,50 @@ def _make_handler(ctx):
                 payload = b"\xef\xbb\xbf" + payload
             self._send(200, payload, ctype="text/plain; charset=utf-8")
 
+        def _req_host(self):
+            """Host 头 → 这个节点实际连得到的 A 地址。
+
+            节点从局域网进来就下发局域网地址，从 Tailscale 进来就下发 Tailscale
+            地址。否则「8899 通了、6379/3306 却连不上」这种半通状态很难排查。
+            """
+            raw = (self.headers.get("Host") or "").strip()
+            if raw.startswith("[") and "]" in raw:
+                return raw[1:raw.index("]")]
+            return raw.rsplit(":", 1)[0] if ":" in raw else raw
+
         def do_GET(self):
+            try:
+                self._do_get()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:                     # 单个请求出错不能拖垮服务
+                _log(f"GET {self.path} 处理失败：{exc.__class__.__name__}: {exc}")
+                try:
+                    self._send(500, {"ok": False, "error": str(exc)[:200]})
+                except Exception:
+                    pass
+
+        def _do_get(self):
             path = self.path.split("?", 1)[0]
             if path == "/health":
                 self._send(200, {"ok": True, "role": "seed", "advertise": ctx.advertise})
             elif path == "/config":
-                self._send(200, ctx.config())
+                self._send(200, ctx.config(self._req_host()))
             elif path == "/env":
-                self._send(200, ctx.env_text(), ctype="text/plain; charset=utf-8")
+                self._send(200, ctx.env_text(self._req_host()),
+                           ctype="text/plain; charset=utf-8")
             elif path in ("/join.sh", "/i"):
-                self._script(JOIN_SH.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}")
+                self._script(JOIN_SH
+                             .replace("__HOSTS__", " ".join(ctx.hosts))
+                             .replace("__SEED__", f"http://{ctx.hosts[0]}:{SEED_PORT}")
                              .replace("__PROBE_B64__", PROBE_B64))
             elif path in ("/join.ps1", "/i.ps1"):
-                self._script(JOIN_PS1.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}")
+                self._script(JOIN_PS1
+                             .replace("__HOSTS__", ",".join(ctx.hosts))
+                             .replace("__SEED__", f"http://{ctx.hosts[0]}:{SEED_PORT}")
                              .replace("__PROBE_B64__", PROBE_B64), bom=True)
             elif path in ("/join.cmd", "/i.cmd"):
-                self._script(JOIN_CMD.replace("__ADVERTISE__", ctx.advertise)
+                self._script(JOIN_CMD.replace("__ADVERTISE__", ctx.hosts[0])
                              .replace("__PORT__", str(SEED_PORT)))
             elif path == "/image":
                 if not IMAGE_TAR.exists():
@@ -1293,6 +1479,18 @@ def _make_handler(ctx):
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            try:
+                self._do_post()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:
+                _log(f"POST {self.path} 处理失败：{exc.__class__.__name__}: {exc}")
+                try:
+                    self._send(500, {"ok": False, "error": str(exc)[:200]})
+                except Exception:
+                    pass
+
+        def _do_post(self):
             path = self.path.split("?", 1)[0]
             if path == "/slot":
                 length = int(self.headers.get("Content-Length", "0"))
@@ -1329,9 +1527,10 @@ def _make_handler(ctx):
     return Handler
 
 
-def _print_invite(advertise, total, online=None):
+def _print_invite(advertise, total, online=None, hosts=None):
     """打印「发给其他机器的那一条命令」。所有机器共用同一条，节点名自动分配。"""
-    win, sh = _join_commands(advertise)
+    hosts = list(hosts or _candidate_hosts(advertise)) or [advertise]
+    win, sh = _join_commands(advertise, hosts)
     others = max(total - 1, 0)
     print("", flush=True)
     if others == 0:
@@ -1342,12 +1541,13 @@ def _print_invite(advertise, total, online=None):
     head = f"========== 另外 {others} 台，每台执行一次（命令完全相同）=========="
     print(head, flush=True)
     win_block = "\n".join("  " + ln for ln in win.splitlines())
-    print(f"Windows（PowerShell 蓝色窗口，整段粘贴；连不上会自己拉起 Tailscale）:\n{win_block}", flush=True)
+    print(f"Windows（PowerShell 蓝色窗口，整段粘贴；会自己挑一个通得上的 A 地址）:\n{win_block}", flush=True)
     print(f"macOS / Linux:\n  {sh}", flush=True)
     print("", flush=True)
     if online is not None:
         print(f"当前在线 {online} / 预期 {total} 台（含 A）", flush=True)
-    print("对方整段粘贴即可；命令先探测 A，不通就自己启动 Tailscale 再重试。", flush=True)
+    print(f"A 的可用地址：{', '.join(hosts)}（局域网优先，Tailscale 只作兜底）", flush=True)
+    print("对方整段粘贴即可；同一 Wi-Fi 下不需要 Tailscale，也不需要登录任何账号。", flush=True)
     print("如果是 CMD 黑窗口：先输入 powershell 回车，再粘贴上面的块。", flush=True)
     print("节点名由 A 按到达顺序自动分配（B、C、D…），对方不用填 IP、口令或名字。", flush=True)
     print(f"查看进度：{CMD} status", flush=True)
@@ -1373,14 +1573,17 @@ def _ensure_local_worker(ctx):
             return
         _log("本机 Worker 还在用旧镜像，按新镜像重建 ...")
 
+    # 本机容器优先走局域网地址：即使 Tailscale 没连上也照常算单
+    local_host = (ctx.hosts or [ctx.mysql_host])[0]
+    cfg = ctx.config(local_host)
     env = {
         "KB_IMAGE": IMAGE_NAME,
-        "KB_DB_HOST": ctx.mysql_host,
+        "KB_DB_HOST": cfg["mysql_host"],
         "KB_DB_PORT": "3306",
         "KB_DB_USER": DB_USER,
         "KB_DB_NAME": "cs",
         "KB_DIST_BACKEND": ctx.backend,
-        "KB_DIST_REDIS_URL": ctx.redis_url,
+        "KB_DIST_REDIS_URL": cfg["redis_url"],
         "KB_DIST_TOPIC": "poc.orders",
         "KB_DIST_CONSUMER_GROUP": "poc-order-workers",
     }
@@ -1412,7 +1615,7 @@ def _ensure_local_worker(ctx):
           "-e", f"KB_DB_PASSWORD={ctx.password}",
           "-e", f"KB_DB_NAME={env['KB_DB_NAME']}",
           "-e", f"KB_DIST_BACKEND={ctx.backend}",
-          "-e", f"KB_DIST_REDIS_URL={ctx.redis_url}",
+          "-e", f"KB_DIST_REDIS_URL={env['KB_DIST_REDIS_URL']}",
           "-e", f"KB_DIST_TOPIC={env['KB_DIST_TOPIC']}",
           "-e", f"KB_DIST_CONSUMER_GROUP={env['KB_DIST_CONSUMER_GROUP']}",
           "-e", "KB_DIST_NODE_NAME=A",
@@ -1426,6 +1629,9 @@ def cmd_seed(args):
 
     advertise = args.advertise or _advertise_ip()
     mysql_host = args.mysql_host or advertise
+    # 节点可用的 A 地址：局域网优先，Tailscale 兜底。
+    # 局域网直连不依赖任何账号登录，这是「不想用 Tailscale」时的主通道。
+    hosts = _candidate_hosts(advertise)
     state = _load_state()
 
     # 先问台数，再干重活：构建/导出镜像要好几分钟，别让人干等
@@ -1481,18 +1687,21 @@ def cmd_seed(args):
         _log(f"中间件 {kind:<6} {host}:{port} " +
              ("可达" if ok else f"不可达 — {err}"))
 
-    _ensure_mysql_account(password, args.allow_host)
-    ok, err = _verify_mysql_account(password, mysql_host)
-    if ok:
-        _log(f"账号连通性验证通过（{DB_USER} -> {mysql_host}）")
-    else:
-        _log(f"警告：用 {DB_USER} 连 {mysql_host}:3306 失败：{err}")
+    # 授权网段：显式 allow_host + 本机局域网网段（局域网直连需要）
+    grant_hosts = [args.allow_host] + _lan_grant_hosts(hosts)
+    _ensure_mysql_account(password, grant_hosts)
+    for h in hosts:
+        ok, err = _verify_mysql_account(password, h)
+        if ok:
+            _log(f"账号连通性验证通过（{DB_USER} -> {h}:3306）")
+        else:
+            _log(f"警告：用 {DB_USER} 连 {h}:3306 失败：{err}")
 
     ctx = SeedContext(
         advertise=advertise, password=password, share_password=not args.no_share_password,
         redis_url=redis_url, kafka_brokers=kafka_brokers,
         mysql_host=mysql_host, allow_host=args.allow_host, backend=backend,
-        expect=total,
+        expect=total, hosts=hosts, redis_local=not args.redis_url,
     )
 
     state["seed"] = advertise
@@ -1512,12 +1721,11 @@ def cmd_seed(args):
                 f"端口 {SEED_PORT} 已被占用：可能已有种子服务在跑"
                 f"（{CMD} status 看一眼，或 {CMD} down 停掉后台服务）") from exc
         raise
-    base = f"http://{advertise}:{SEED_PORT}"
     _log(f"集群状态：Redis {redis_url}（在 A 上，B 关机不影响）")
-    _log(f"种子服务已启动：{base}（Ctrl+C 停止，已加入的节点不受影响）")
-    _print_invite(advertise, total)
+    _log(f"种子服务已启动，本机可用地址：{', '.join(hosts)}（Ctrl+C 停止，已加入的节点不受影响）")
+    _print_invite(advertise, total, hosts=hosts)
     if ctx.share_password:
-        print("提示：/env 会下发数据库口令，仅供 Tailnet 内部使用；"
+        print("提示：/env 会下发数据库口令，仅限同一局域网 / Tailnet 内部使用；"
               "如需更严格请用 --no-share-password 重启 seed。", flush=True)
     _ensure_local_worker(ctx)
     _start_tailscale_keeper(advertise)
@@ -1545,15 +1753,57 @@ def _seed_alive(advertise, timeout=2):
         return False
 
 
+def _node_stats():
+    """从 Redis 心跳读每个节点「现在活着 + 处理了多少单」。
+
+    注册表里的节点是「来过」；心跳键（TTL 120 秒）才是「现在在算」。
+    B 睡眠后仍留在注册表里，只按注册表数台数会让人误以为集群是好的。
+    返回 {节点名: {"workers": 进程数, "processed": 累计处理数}}；Redis 不可达返回 None。
+    """
+    try:
+        import redis
+    except Exception:
+        return None
+    url = _load_state().get("redis_url") or f"redis://127.0.0.1:{REDIS_PORT}/0"
+    try:
+        r = redis.Redis.from_url(url, socket_timeout=3, socket_connect_timeout=3)
+        stats = {}
+        for k in r.scan_iter(match="poc:node:*", count=200):
+            raw = r.get(k)
+            if not raw:
+                continue
+            try:
+                info = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+            except Exception:
+                continue
+            name = str(info.get("node") or "").strip()
+            if not name:
+                continue
+            cur = stats.setdefault(name, {"workers": 0, "processed": 0})
+            cur["workers"] += 1
+            cur["processed"] += int(info.get("processed") or 0)
+        return stats
+    except Exception:
+        return None
+
+
+def _live_nodes():
+    stats = _node_stats()
+    return None if stats is None else set(stats)
+
+
 def _online_count(advertise, timeout=5):
-    """已注册节点数 + 种子 A 自己。连不上返回 None。"""
+    """真正在算的节点数（含 A）。连不上返回 None。"""
     try:
         raw = json.loads(_http_get(f"http://{advertise}:{SEED_PORT}/nodes",
                                    timeout=timeout).decode("utf-8"))
         nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
-        return len(nodes) + 1
     except Exception:
         return None
+    live = _live_nodes()
+    if live is None:
+        return len(nodes) + 1
+    return 1 + len([n for n in nodes if n in live])
 
 
 def cmd_up(args):
@@ -1965,23 +2215,43 @@ def cmd_status(args):
     try:
         raw = json.loads(_http_get(base + "/nodes").decode("utf-8"))
     except Exception:
-        raise RuntimeError(f"连不上种子服务 {base}：先在 A 上运行 {CMD}（并确认 Tailscale 已连接）")
+        raise RuntimeError(f"连不上种子服务 {base}：先在 A 上运行 {CMD}（确认服务在跑、网络可达）")
     # 兼容旧格式（直接返回节点字典）
     nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
     expect = raw.get("expect", 0) if isinstance(raw, dict) else 0
-    online = len(nodes)
-    if expect:
-        _log(f"在线 {online + 1} / 预期 {expect} 台（含种子 A）")
+    stats = _node_stats()                     # None = 查不到心跳（Redis 不可达）
+    if stats is None:
+        online = len(nodes) + 1
+        note = "（心跳不可查，按注册表计）"
     else:
-        _log(f"在线 {online + 1} 台（含种子 A）")
-    _log(f"{'节点':<12} {'进程数':<8} {'来源IP':<16} {'注册时间'}")
-    _log(f"{'A(种子)':<12} {'-':<8} {seed:<16} -")
+        online = 1 + len([n for n in nodes if n in stats])
+        note = ""
+    if expect:
+        _log(f"在线 {online} / 预期 {expect} 台（含种子 A）{note}")
+    else:
+        _log(f"在线 {online} 台（含种子 A）{note}")
+    _log(f"{'节点':<12} {'进程':<6} {'处理':<6} {'来源IP':<16} {'状态'}")
+    a = (stats or {}).get("A")
+    if stats is None:
+        _log(f"{'A(种子)':<12} {'-':<6} {'-':<6} {seed:<16} 未知")
+    elif a:
+        _log(f"{'A(种子)':<12} {str(a['workers']):<6} {str(a['processed']):<6} {seed:<16} 运行中")
+    else:
+        _log(f"{'A(种子)':<12} {'-':<6} {'-':<6} {seed:<16} 本机 Worker 未运行")
     for name, info in sorted(nodes.items()):
-        ts = info.get("joined_at") or 0
-        stamp = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "-"
-        _log(f"{name:<12} {str(info.get('workers', '-')):<8} {info.get('ip', '-'):<16} {stamp}")
-    if expect and online + 1 < expect:
-        _log(f"还差 {expect - online - 1} 台：把 {CMD} invite 给出的命令发给它执行即可")
+        st = (stats or {}).get(name)
+        if stats is None:
+            state, proc = "未知", "-"
+        elif st:
+            state, proc = "运行中", str(st["processed"])
+        else:
+            ts = info.get("joined_at") or 0
+            last = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "-"
+            state, proc = f"已掉线（注册于 {last}）", "-"
+        workers = st["workers"] if st else info.get("workers", "-")
+        _log(f"{name:<12} {str(workers):<6} {proc:<6} {info.get('ip', '-'):<16} {state}")
+    if expect and online < expect:
+        _log(f"还差 {expect - online} 台：把 {CMD} invite 给出的命令发给它执行即可")
 
     # Tailnet 上还没加入集群的设备：分清「Tailscale 没连」和「没执行加入命令」
     joined_ips = {str(info.get("ip") or "") for info in nodes.values()}
@@ -1989,13 +2259,12 @@ def cmd_status(args):
     if peers:
         _log("")
         _log("Tailnet 上的其他设备（尚未加入集群）：")
-        for ip, host, os_name, state in peers:
-            offline = state.startswith("offline")
-            _log(f"  {host:<22} {ip:<16} {os_name:<8} {'离线（Tailscale 没连上）' if offline else '在线，等它执行加入命令'}")
-        if any(p[3].startswith("offline") for p in peers):
-            _log("  标「离线」的机器：睡眠/关机会显示离线，先把它唤醒；")
-            _log("  唤醒后粘加入命令即可——新命令会自己拉起 Tailscale 并重试，")
-            _log("  只有真的没登录（Logged out）才需要你在那台机器上扫码。")
+        for ip, host, os_name, online_peer in peers:
+            _log(f"  {host:<22} {ip:<16} {os_name:<8} "
+                 f"{'在线' if online_peer else '离线'}，尚未加入集群")
+        if any(not p[3] for p in peers):
+            _log("  「离线」= 这台机器现在不在线（睡眠/关机/没连网）。先唤醒它，")
+            _log("  再粘加入命令；命令会自己挑一个通得上的 A 地址（局域网优先）。")
 
 
 def cmd_invite(args):
