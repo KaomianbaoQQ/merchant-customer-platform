@@ -1993,8 +1993,9 @@ def cmd_status(args):
             offline = state.startswith("offline")
             _log(f"  {host:<22} {ip:<16} {os_name:<8} {'离线（Tailscale 没连上）' if offline else '在线，等它执行加入命令'}")
         if any(p[3].startswith("offline") for p in peers):
-            _log("  标「离线」的机器：先在它上面打开 Tailscale 并确认显示 Connected，")
-            _log("  Tailscale 通了之后再执行加入命令，否则会 curl 超时。")
+            _log("  标「离线」的机器：睡眠/关机会显示离线，先把它唤醒；")
+            _log("  唤醒后粘加入命令即可——新命令会自己拉起 Tailscale 并重试，")
+            _log("  只有真的没登录（Logged out）才需要你在那台机器上扫码。")
 
 
 def cmd_invite(args):
