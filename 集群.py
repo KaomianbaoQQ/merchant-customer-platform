@@ -898,20 +898,36 @@ def _ensure_local_redis(advertise):
         _log(f"本机 Redis 已在运行（127.0.0.1:{REDIS_PORT}），直接复用")
         return password
 
-    # 端口被占但 PING 不通：多半是另一个设了不同口令的 Redis，不能再起一个抢端口
-    try:
-        socket.create_connection(("127.0.0.1", REDIS_PORT), 2).close()
-        raise RuntimeError(
-            f"本机 {REDIS_PORT} 端口已被占用，但用当前口令 PING 不通（可能设了别的密码）。"
-            f"请设置 KB_REDIS_PASSWORD 为它的口令，"
-            f"或改用 --redis-url redis://:<口令>@<主机>:{REDIS_PORT}/0 指定它")
-    except RuntimeError:
-        raise
-    except Exception:
-        pass
-
     if not _docker_ok():
         raise RuntimeError("本机没有可用的 Redis，也没有 docker —— 集群需要一台常开的 Redis")
+
+    # 旧部署的 kb-redis 是无口令启动的：重建一次让 --requirepass 生效。
+    # 数据在命名卷里（AOF），重建不丢；别人的 Redis 一律不碰，只报错让人指定口令。
+    r = _run(["docker", "inspect", "-f", "{{.State.Running}}", REDIS_CONTAINER],
+             check=False, capture=True, quiet=True)
+    ours = r.returncode == 0
+    if ours:
+        cmdline = _run(["docker", "inspect", "-f", "{{json .Config.Cmd}}", REDIS_CONTAINER],
+                       check=False, capture=True, quiet=True).stdout or ""
+        running = r.stdout.strip() == "true"
+        if "requirepass" not in cmdline and (not running or _redis_ping()):
+            _log(f"Redis 容器 {REDIS_CONTAINER} 还是无口令的旧实例，"
+                 f"重建为带口令（数据卷 {REDIS_VOLUME} 保留，AOF 不丢）...")
+            _run(["docker", "rm", "-f", REDIS_CONTAINER], check=False, capture=True)
+            ours = False
+
+    if not ours:
+        # 端口被占但当前口令 PING 不通：是别人的 Redis，不能再起一个抢端口
+        try:
+            socket.create_connection(("127.0.0.1", REDIS_PORT), 2).close()
+            raise RuntimeError(
+                f"本机 {REDIS_PORT} 端口已被占用，但用当前口令 PING 不通（可能设了别的密码）。"
+                f"请设置 KB_REDIS_PASSWORD 为它的口令，"
+                f"或改用 --redis-url redis://:<口令>@<主机>:{REDIS_PORT}/0 指定它")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
 
     r = _run(["docker", "inspect", "-f", "{{.State.Running}}", REDIS_CONTAINER],
              check=False, capture=True, quiet=True)
