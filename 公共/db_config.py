@@ -36,6 +36,7 @@ def _read_db_config():
 
 READ_CONFIG = _read_db_config()
 _READ_ENABLED = READ_CONFIG is not DB_CONFIG
+_READ_FAIL_WARNED = False
 
 
 def get_conn():
@@ -47,8 +48,19 @@ def get_read_conn():
     """获取读连接：配置了从库则走从库，否则回退主库。
 
     用于可容忍短暂延迟的读密集查询（列表、统计、画像）。
+
+    从库通常是另一台随时可能关机的机器，所以连接失败时**自动落回主库**，
+    只告警一次 —— 查询变慢，但不会因为从库掉线而报错。
     """
-    return pymysql.connect(**READ_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+    global _READ_FAIL_WARNED
+    if _READ_ENABLED:
+        try:
+            return pymysql.connect(**READ_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+        except (pymysql.err.OperationalError, pymysql.err.InterfaceError) as exc:
+            if not _READ_FAIL_WARNED:
+                print(f"[db] 从库不可用，已自动改用主库：{exc}", flush=True)
+                _READ_FAIL_WARNED = True
+    return pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor)
 
 
 def read_enabled():

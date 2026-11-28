@@ -555,7 +555,7 @@ curl --noproxy '*' -fsSL http://<A的IP>:8899/join.sh | sh
 
 见 `数据库分布方案.md`。要点：
 
-- **读写分离**：`公共/db_config.py` 提供 `get_read_conn()`，读密集查询（订单列表、统计、日志）走从库，写与强一致读走主库。配置 `KB_DB_READ_HOST` 等环境变量启用，未配置自动回退主库。
+- **读写分离**：`公共/db_config.py` 提供 `get_read_conn()`，读密集查询（订单列表、统计、日志）走从库，写与强一致读走主库。配置 `KB_DB_READ_HOST` 等环境变量启用；未配置、或从库连接失败时都会自动落回主库（只告警一次），从库机器关机不影响可用性。
 - **下单性能修复**：`ensure_tables()` 加 300 秒 TTL 守卫，不再每单跑 DDL。
 - **分表**：`工具/订单分区.py` 用 MySQL 原生 KEY(user_id) 分区，表名不变、读写 SQL 零改动。工具支持 `check`/`apply`/`rollback`。
 - **主从配置**：`工具/配置主从复制.py` 检查 A 主库状态并生成 B 从库指令。A 的 binlog 已开启。
