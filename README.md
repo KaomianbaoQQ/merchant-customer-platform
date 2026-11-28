@@ -528,6 +528,59 @@ GET  /api/v2/orders/async/{id} # 查询 queued / processing / done / failed
 
 **POC 边界**：库存以 Redis 为准（MySQL `cs.sku_stock` 只做初始种子），下单成功后 Worker 调 `create_checkout_orders(..., reservation_id="poc:"+request_id)` 跳过 MySQL 行锁预占。它验证的是削峰与并行落库能力，**不是**淘宝级一致性方案。生产化还需要：MySQL 分库分表、Outbox 事务消息、幂等表持久化、消费者重放与监控告警、网关级限流、异地多活。
 
+### 第二台机器只跑标准中间件（不提供项目代码）
+
+B 机器只安装 Docker，运行 Kafka 与 Redis 的官方镜像；没有项目代码、`config.json`、密钥或任何业务数据。A 机器保留全部项目代码、API、Worker 和 MySQL。
+
+这种模式下 B 分担的是**消息代理与缓存层的 CPU / 内存**（此前压测中 Kafka 峰值约 148% CPU、1.44 GB 内存）。订单计算与落库仍在 A；若要分担这部分，B 必须运行我们提供的程序，与“零项目代码”冲突。
+
+**B 机器**（假设 B 的 IP 为 `192.168.1.11`，A 为 `192.168.1.10`）：
+
+```bash
+# Redis：防火墙只放行 A 的 6379；无密码，切勿暴露公网
+docker run -d --name poc-redis -p 6379:6379 \
+  redis:6-alpine redis-server --appendonly no \
+  --maxmemory 512mb --maxmemory-policy allkeys-lru
+
+# Kafka：KRaft 单节点；广播地址必须是 B 的 IP，否则 A 会连到自己的 localhost
+docker run -d --name poc-kafka --hostname kafka -p 9092:9092 \
+  -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://192.168.1.11:9092 \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+  -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+  -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+  -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk \
+  apache/kafka:3.9.1
+
+# 建立 16 分区主题（默认自动建的主题只有 1 个分区）
+docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --create --if-not-exists \
+  --topic poc.orders --partitions 16 --replication-factor 1
+```
+
+B 上 `6379` 与 `9092` 的防火墙规则只放行 A 的 IP；Redis 当前无密码，不要暴露到公网。
+
+**A 机器**：启动业务进程时把中间件地址指向 B。环境变量优先于 `config.json`，无需修改配置文件。
+
+```bash
+export KB_DIST_REDIS_URL='redis://192.168.1.11:6379/0'
+export KB_DIST_KAFKA_BROKERS='192.168.1.11:9092'
+
+# 终端 1：API
+.venv/bin/gunicorn --workers 8 --threads 4 --worker-class gthread \
+  --bind 127.0.0.1:8000 --timeout 120 --graceful-timeout 30 '后端.app:create_app()'
+
+# 终端 2：Worker
+.venv/bin/python -m 分布式.Worker --workers 8
+```
+
+`docker-compose.yml` 只用于 A 的单机模式；双机模式按上面的 `docker run` 命令在 B 上启动中间件。验证方式：在 A 上提交一单并查询状态，同时在 B 上查看 `docker logs poc-kafka` 无异常。
+
 ## 四、智能分析（用户画像 / 商品购买可能性）
 
 用「算法」把顾客与商品数据变成看得懂的结论：**管理员**看全体用户画像与商品购买可能性，  

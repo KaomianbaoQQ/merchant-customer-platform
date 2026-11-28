@@ -45,6 +45,10 @@ config.local.json
 分布式/资源曲线*.csv
 分布式/资源曲线*.json
 
+# B 节点镜像交付产物：体积大且可重新导出，不进仓库
+B节点交付包.zip
+交付包_B节点/
+
 # 商户后台运行期数据（商品数据 products.json 请保留）
 商户界面/chat.json
 商户界面/.store.lock
