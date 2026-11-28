@@ -39,6 +39,8 @@ A（种子节点，一条命令）:
     ./集群 / down                                 # 启动（默认后台）/ 全部停止
     python3 集群.py status --seed 100.120.133.27   # 查看在线节点与还差几台
     python3 集群.py invite                         # 重新打印加入命令
+    ./集群 forget C                                # 永久退役一台，名字可复用
+    ./集群 stop                                    # 在要关的那台上：干净退出，只停本机 Worker
     python3 集群.py middleware                     # 查看/启动 A 上的 Redis
     python3 集群.py doctor --seed 100.120.133.27   # 诊断到 Redis/MySQL 的连通性
     python3 集群.py stop                           # 只停本机 Worker
@@ -854,7 +856,7 @@ def _ensure_remote_redis(url):
     _log(f"外部 Redis 可用：{host}:{port}")
 
 
-WORKER_SCHEMA = "2"   # 与 分布式/Dockerfile.worker 的 LABEL kb.worker.schema 对应
+WORKER_SCHEMA = "3"   # 与 分布式/Dockerfile.worker 的 LABEL kb.worker.schema 对应
 
 
 def _image_schema():
@@ -945,6 +947,7 @@ else
 fi
 get() { sed -n "s/^$1=//p" "$ENVFILE" | head -n 1 | tr -d '\r'; }
 IMAGE=$(get KB_IMAGE)
+IMAGE_ID=$(get KB_IMAGE_ID)
 DB_HOST=$(get KB_DB_HOST)
 DB_PORT=$(get KB_DB_PORT)
 DB_USER=$(get KB_DB_USER)
@@ -973,8 +976,25 @@ fi
 WORKERS="${KB_DIST_WORKERS:-4}"
 say "节点=$NODE 进程=$WORKERS MySQL=$DB_HOST Redis=$REDIS_URL"
 
-if ! $RT image inspect "$IMAGE" >/dev/null 2>&1; then
-  say "首次加入：下载 Worker 镜像（约 47MB）..."
+LOCAL_IMAGE_ID=""
+if $RT image inspect "$IMAGE" >/dev/null 2>&1; then
+  LOCAL_IMAGE_ID=$($RT image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)
+fi
+# 本地没有、或者和 A 上的不是同一个镜像（A 重建过）都要重新拉一次。
+# 只判断「本地有没有」会让节点永远停在旧镜像上，A 修好的 Worker 传不过去。
+NEED_IMAGE=0
+if [ -z "$IMAGE_ID" ]; then
+  # 老版本 seed 不下发 IMAGE_ID，退回旧行为：本地没有才下载
+  [ -n "$LOCAL_IMAGE_ID" ] || NEED_IMAGE=1
+elif [ "$LOCAL_IMAGE_ID" != "$IMAGE_ID" ]; then
+  NEED_IMAGE=1
+fi
+if [ "$NEED_IMAGE" = "1" ]; then
+  if [ -n "$LOCAL_IMAGE_ID" ]; then
+    say "Worker 镜像有更新，重新下载（约 47MB）..."
+  else
+    say "首次加入：下载 Worker 镜像（约 47MB）..."
+  fi
   TAR="${TMPDIR:-/tmp}/kb-worker.tar"
   if command -v curl >/dev/null 2>&1; then
     curl --noproxy '*' -fsS "$SEED/image" -o "$TAR" || die "镜像下载失败"
@@ -985,7 +1005,7 @@ if ! $RT image inspect "$IMAGE" >/dev/null 2>&1; then
   $RT load -i "$TAR" >/dev/null || die "$RT load 失败"
   rm -f "$TAR"
 else
-  say "本地已有 Worker 镜像，跳过下载"
+  say "Worker 镜像已是最新，跳过下载"
 fi
 
 # 容器出网自检：梯子的 TUN / 全局模式常只放行宿主机进程，
@@ -1127,13 +1147,30 @@ $workers = $env:KB_DIST_WORKERS
 if (-not $workers) { $workers = '4' }
 Info "节点=$nodeName 进程=$workers MySQL=$($map['KB_DB_HOST']) Redis=$($map['KB_DIST_REDIS_URL'])"
 
-# 3. 镜像
+# 3. 镜像（本地没有，或与 A 上的不是同一个镜像，都要重新拉一次）
+$localImageId = ''
 & docker image inspect $map['KB_IMAGE'] 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+if ($LASTEXITCODE -eq 0) {
+    $localImageId = [string](& docker image inspect -f '{{.Id}}' $map['KB_IMAGE'] 2>$null)
+    $localImageId = $localImageId.Trim()
+}
+$wantImageId = ''
+if ($map.ContainsKey('KB_IMAGE_ID')) { $wantImageId = $map['KB_IMAGE_ID'] }
+$needImage = $false
+if (-not $localImageId) {
+    $needImage = $true
+} elseif ($wantImageId -and $localImageId -ne $wantImageId) {
+    $needImage = $true
+}
+if ($needImage) {
     $tmpDir = $env:TEMP
     if (-not $tmpDir) { $tmpDir = [IO.Path]::GetTempPath() }
     $tar = Join-Path $tmpDir 'kb-worker.tar'
-    Info '首次加入：下载 Worker 镜像（约 47MB，请稍候）...'
+    if ($localImageId) {
+        Info 'Worker 镜像有更新，重新下载（约 47MB，请稍候）...'
+    } else {
+        Info '首次加入：下载 Worker 镜像（约 47MB，请稍候）...'
+    }
     try {
         Invoke-WebRequest -Uri "$Seed/image" -OutFile $tar -UseBasicParsing -TimeoutSec 900
     } catch {
@@ -1144,7 +1181,7 @@ if ($LASTEXITCODE -ne 0) {
     if ($LASTEXITCODE -ne 0) { Fail 'docker load 失败' }
     Remove-Item $tar -Force -ErrorAction SilentlyContinue
 } else {
-    Info '本地已有 Worker 镜像，跳过下载'
+    Info 'Worker 镜像已是最新，跳过下载'
 }
 
 # 3.5 容器出网自检（梯子的 TUN / 全局模式常吞掉容器流量）
@@ -1378,6 +1415,9 @@ class SeedContext:
         # Redis 跑在 A 本机时，给每个节点下发「它自己连得通的那个地址」，
         # 而不是固定一个 Tailscale 地址——这样没有 Tailscale 也能跑。
         self.redis_local = bool(redis_local)
+        # 镜像 ID 也下发给节点：本地已有镜像但 ID 对不上，说明 A 重建过，
+        # 节点会重新下载——否则修好的 Worker 逻辑永远传不过去。
+        self.image_id = _image_id() or ""
 
     def resolved_host(self, host=""):
         """把请求来源的 Host 头折算成节点该用的 A 地址。"""
@@ -1402,6 +1442,7 @@ class SeedContext:
             "topic": "poc.orders",
             "consumer_group": "poc-order-workers",
             "image": IMAGE_NAME,
+            "image_id": self.image_id,
         }
 
     def env_text(self, host=""):
@@ -1414,7 +1455,8 @@ class SeedContext:
                  f"KB_DIST_REDIS_URL={cfg['redis_url']}",
                  f"KB_DIST_TOPIC={cfg['topic']}",
                  f"KB_DIST_CONSUMER_GROUP={cfg['consumer_group']}",
-                 f"KB_IMAGE={cfg['image']}"]
+                 f"KB_IMAGE={cfg['image']}",
+                 f"KB_IMAGE_ID={cfg.get('image_id') or ''}"]
         if cfg["kafka_brokers"]:
             lines.append(f"KB_DIST_KAFKA_BROKERS={cfg['kafka_brokers']}")
         if self.share_password:
@@ -2443,6 +2485,10 @@ def cmd_status(args):
     if expect and online < expect:
         _log(f"还差 {expect - online} 台（下一个节点名 {_next_slot_name()}）："
              f"把 {CMD} invite 给出的命令发给它执行即可")
+    offline = [n for n in sorted(nodes) if stats is not None and n not in stats]
+    if offline:
+        _log(f"已掉线的机器如果不再用了：{CMD} forget {' '.join(offline)}"
+             f"（只清名单，不动正在跑的节点）")
 
     # Tailnet 上还没加入集群的设备：分清「Tailscale 没连」和「没执行加入命令」
     joined_ips = {str(info.get("ip") or "") for info in nodes.values()}
@@ -2521,6 +2567,57 @@ def cmd_middleware(args):
         _log(f"（详细状态读取失败：{exc}）")
 
 
+def cmd_forget(args):
+    """把不再使用的机器从名单里摘掉（名字可以重新分配）。
+
+    只改 A 的 集群状态.json，不碰任何正在运行的容器——所以对活着的节点
+    也安全，只是它重启后会自动重新注册回来。
+    """
+    wanted = [str(n).strip() for n in (args.names or []) if str(n).strip()]
+    if not wanted:
+        raise RuntimeError(f"要摘掉哪台？例如 {CMD} forget C（也可以写 IP 或主机名）")
+    state = _load_state()
+    nodes = state.get("nodes") or {}
+    slots = state.get("slots") or {}
+    removed = []
+    for raw in wanted:
+        key = raw.upper()
+        if key not in nodes and key not in slots:
+            # 允许按 IP / 主机名指定，省得去查节点名
+            for nm in list(slots) + list(nodes):
+                info = slots.get(nm) or nodes.get(nm) or {}
+                if raw.lower() in (str(info.get("ip") or "").lower(),
+                                   str(info.get("hostname") or "").lower()):
+                    key = nm
+                    break
+        if key in nodes or key in slots:
+            if key == "A":
+                _log("A 是种子节点，不能摘掉（状态都在它上面）")
+                continue
+            nodes.pop(key, None)
+            slots.pop(key, None)
+            removed.append(key)
+        else:
+            _log(f"名单里没有 {raw}（{CMD} status 看现有节点）")
+    if not removed:
+        return
+
+    state["nodes"] = nodes
+    state["slots"] = slots
+    expect = int(state.get("expect") or 0)
+    if expect:
+        state["expect"] = max(1, expect - len(removed))
+    _save_state(state)
+
+    live = _node_stats() or {}
+    for nm in removed:
+        if nm in live:
+            _log(f"注意：{nm} 现在还在算。它被摘掉的只是名单记录，容器重启后会自己重新注册；"
+                 f"要彻底下线，请在那台执行 {CMD} stop")
+    _log(f"已摘掉：{'、'.join(removed)}；名字可再次分配，预期台数 {expect} → "
+         f"{state.get('expect')}")
+
+
 def cmd_stop(args):
     if not _docker_ok():
         raise RuntimeError("未找到 docker")
@@ -2594,9 +2691,13 @@ def main():
     sp = sub.add_parser("stop", help="停止本机 Worker")
     sp.set_defaults(func=cmd_stop)
 
+    sp = sub.add_parser("forget", help="把不再用的机器从名单里摘掉（名字可重新分配）")
+    sp.add_argument("names", nargs="*", help="节点名 / IP / 主机名，可写多个")
+    sp.set_defaults(func=cmd_forget)
+
     argv = sys.argv[1:]
     known = {"seed", "invite", "up", "down", "install", "join", "doctor", "status",
-             "middleware", "stop"}
+             "middleware", "stop", "forget"}
     if len(argv) == 1 and argv[0].isdigit():
         # ./集群 3 = ./集群 --nodes 3：最短写法
         argv = ["up", "--nodes", argv[0]]

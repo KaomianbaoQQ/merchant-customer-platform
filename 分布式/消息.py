@@ -139,6 +139,21 @@ class _RedisConsumer:
                 batches[stream] = records
         return batches
 
+    def defer(self, msg_id):
+        """把这条消息留在 pending 里，先不确认。
+
+        场景：原节点被关机/杀掉，抢占锁（poc:claim，TTL 300 秒）还没过期，
+        接管的节点抢不到锁。此时若照常 ack，这条请求就静默消失了——订单不会
+        落库，前端也查不到。留在 pending 里，60 秒后会再次被接管，锁过期后
+        就能正常处理，代价只是这一单晚几分钟。
+        """
+        if not msg_id:
+            return
+        try:
+            self._ack.remove(msg_id)
+        except ValueError:
+            pass
+
     def commit(self):
         """确认已处理的消息。Redis 不可达时抛异常，宁可重投也不静默丢单。"""
         ids = self._ack

@@ -145,6 +145,10 @@ def run(worker_id, node_name=None):
                             库存.release(rid)
                             状态.set_status(rid, "failed", error=result)
                             状态.release_claim(rid, owner)
+                    if result == "skip:claimed" and hasattr(consumer, "defer"):
+                        # 锁还在别的节点手里（多半是那台刚被关机，锁还没过期）。
+                        # 不能确认：确认了这条请求就永远丢了。留在 pending 里等下次接管。
+                        consumer.defer(getattr(record, "offset", None))
                     total += 1
                     if total % 100 == 0:
                         rate = total / max(0.001, time.time() - started)

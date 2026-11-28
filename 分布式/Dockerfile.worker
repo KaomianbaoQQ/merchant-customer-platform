@@ -11,7 +11,7 @@ ARG PYTHON_BASE=docker.m.daocloud.io/library/python:3.11-slim
 FROM ${PYTHON_BASE}
 
 # 镜像内容版本：集群.py 用它判断要不要重建（缺 store.py 的旧镜像会下单失败）
-LABEL kb.worker.schema="2"
+LABEL kb.worker.schema="3"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
