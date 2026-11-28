@@ -13,6 +13,7 @@ A（种子节点，一条命令）:
     # 构建/导出 Worker 镜像、创建 MySQL 账号、启动 8899 服务，
     # 并在终端打印其他机器要执行的那一条命令。
     # 不想交互：./集群 --nodes 3
+    # 加机器：./集群 3（改大台数，立即生效，再把同一条命令发给新机器）
 
 任意机器（B / C / D ...），粘贴 A 打印的那一段，每台完全相同：
     Windows（PowerShell 蓝色窗口，整段粘贴）:
@@ -66,6 +67,7 @@ A（种子节点，一条命令）:
 """
 import argparse
 import base64
+import html
 import http.server
 import json
 import os
@@ -613,6 +615,37 @@ def _alloc_slot(ip, hostname=""):
         slots[name] = {"ip": ip, "hostname": hostname, "at": int(time.time())}
         _save_state(state)
         return name
+
+
+def _next_slot_name(state=None):
+    """下一个加入的机器会拿到什么名字（B、C、D…），用来在提示里说人话。"""
+    state = state if isinstance(state, dict) else _load_state()
+    used = set(state.get("slots") or {}) | set(state.get("nodes") or {})
+    for c in SLOT_LETTERS:
+        if c not in used:
+            return c
+    n = 1
+    while f"N{n}" in used:
+        n += 1
+    return f"N{n}"
+
+
+def _set_expect(total, quiet=False):
+    """改「一共几台」。/nodes 每次都读状态文件，所以运行中的种子无需重启。"""
+    state = _load_state()
+    old = int(state.get("expect") or 0)
+    if old == total:
+        if not quiet:
+            _log(f"预期台数未变（仍是 {total} 台）")
+        return old
+    state["expect"] = total
+    _save_state(state)
+    if not quiet:
+        hint = "改了，立即生效（种子服务不用重启）"
+        if total < old:
+            hint += "；已经加入的机器不会被踢掉，要停某台请在那台执行 {} stop".format(CMD)
+        _log(f"预期台数 {old} → {total} 台：{hint}")
+    return old
 
 
 def _ask_count(default, total_machines=True):
@@ -1439,7 +1472,9 @@ def _make_handler(ctx):
 
         def _do_get(self):
             path = self.path.split("?", 1)[0]
-            if path == "/health":
+            if path in ("/", "/index.html"):
+                self._send(200, _status_page(ctx.advertise), ctype="text/html; charset=utf-8")
+            elif path == "/health":
                 self._send(200, {"ok": True, "role": "seed", "advertise": ctx.advertise})
             elif path == "/config":
                 self._send(200, ctx.config(self._req_host()))
@@ -1527,18 +1562,161 @@ def _make_handler(ctx):
     return Handler
 
 
+def _status_page(advertise):
+    """浏览器打开 http://A:8899/ 时看到的状态页。
+
+    原来根路径是 404 JSON，把地址敲进浏览器只会看到 {"error": "not found"}，
+    很像「服务打不开了」。这里给一个人能看懂的页面：谁在线、还差几台、
+    下一个节点叫什么、加入命令是什么。
+    """
+    state = _load_state()
+    expect = int(state.get("expect") or 0)
+    nodes = state.get("nodes") or {}
+    stats = _node_stats()
+    if stats is None:
+        online = len(nodes) + 1
+        note = "Redis 心跳读不到，这里按历史注册表估算"
+    else:
+        online = 1 + len([n for n in nodes if n in stats])
+        note = ""
+    missing = max(expect - online, 0) if expect else 0
+    hosts = _candidate_hosts(advertise) or [advertise]
+    sh_cmd = _join_commands(advertise, hosts)[1]
+    nxt = _next_slot_name(state)
+
+    rows = []
+    a = (stats or {}).get("A")
+    rows.append((
+        "A（种子）", socket.gethostname(), advertise,
+        a["workers"] if a else "—", a["processed"] if a else "—",
+        True if a else False, "运行中" if a else "本机 Worker 未运行",
+    ))
+    for name in sorted(nodes):
+        info = nodes[name]
+        st = (stats or {}).get(name)
+        rows.append((
+            name, str(info.get("hostname") or "—"), str(info.get("ip") or "—"),
+            st["workers"] if st else "—", st["processed"] if st else "—",
+            bool(st), "运行中" if st else "已掉线",
+        ))
+
+    body_rows = "".join(
+        "<tr><td><b>{}</b></td><td>{}</td><td class=mono>{}</td><td>{}</td><td>{}</td>"
+        "<td><span class=\"tag {}\">{}</span></td></tr>".format(
+            html.escape(n), html.escape(h), html.escape(ip),
+            html.escape(str(w)), html.escape(str(p)),
+            "ok" if live else "muted", html.escape(txt))
+        for n, h, ip, w, p, live, txt in rows
+    )
+    total_workers = sum((stats or {}).get(k, {}).get("workers", 0) for k in (stats or {}))
+    total_done = sum((stats or {}).get(k, {}).get("processed", 0) for k in (stats or {}))
+
+    if expect and missing:
+        head = f"还差 {missing} 台"
+        sub = f"下一个加入的机器会拿到节点名 <b>{html.escape(nxt)}</b>"
+        cmd_html = f"<pre>{html.escape(sh_cmd)}</pre>"
+        tip = ("Windows 用终端里 <code>集群 invite</code> 打印的 PowerShell 那一段；"
+               "也可以直接下载 <a href='/i.ps1'>/i.ps1</a>。")
+    elif expect:
+        head = "已全部到齐"
+        sub = f"要加机器：先执行 <code>{CMD} --nodes {expect + 1}</code>"
+        cmd_html = ""
+        tip = ""
+    else:
+        head = "还没设置预期台数"
+        sub = f"在 A 上执行 <code>{CMD}</code> 或 <code>{CMD} --nodes 3</code>"
+        cmd_html = ""
+        tip = ""
+
+    kpi_expect = f" / {expect}" if expect else ""
+    return f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>商城集群 · A（种子）</title>
+<style>
+:root{{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#1f2430;--dim:#6b7280;
+--line:#e5e7eb;--ok:#0f9d58;--warn:#b45309}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#111318;--card:#1a1d23;--fg:#e8eaf0;
+--dim:#9aa2b1;--line:#2a2f38;--ok:#3ddc84;--warn:#f0b100}}}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--fg);
+font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}}
+main{{max-width:880px;margin:0 auto;padding:34px 20px 64px}}
+h1{{font-size:21px;margin:0 0 4px}}
+h2{{font-size:15px;margin:30px 0 10px;color:var(--dim);font-weight:600;
+letter-spacing:.02em;text-transform:uppercase}}
+.sub{{color:var(--dim);font-size:13px;margin:0 0 20px}}
+.kpis{{display:flex;gap:12px;flex-wrap:wrap}}
+.kpi{{flex:1 1 150px;background:var(--card);border:1px solid var(--line);
+border-radius:10px;padding:14px 16px}}
+.kpi b{{display:block;font-size:24px;line-height:1.2;font-variant-numeric:tabular-nums}}
+.kpi span{{color:var(--dim);font-size:12px}}
+table{{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);
+border-radius:10px;overflow:hidden;font-size:14px}}
+th,td{{padding:9px 12px;text-align:left;border-bottom:1px solid var(--line)}}
+th{{font-size:12px;color:var(--dim);font-weight:600;background:transparent}}
+tr:last-child td{{border-bottom:0}}
+.mono{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}}
+.tag{{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;
+border:1px solid var(--line);color:var(--dim)}}
+.tag.ok{{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent)}}
+.box{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}}
+pre{{margin:12px 0 0;padding:12px 14px;background:var(--bg);border:1px solid var(--line);
+border-radius:8px;overflow-x:auto;font-size:12px;line-height:1.5;
+font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all}}
+code{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;
+background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:1px 5px}}
+a{{color:#4b6cf5}}
+.foot{{margin-top:26px;color:var(--dim);font-size:12px}}
+</style></head><body><main>
+<h1>商城集群 <span class="tag ok">种子服务在线</span></h1>
+<p class="sub">A 的地址：{' / '.join(html.escape(h) for h in hosts)} · 端口 {SEED_PORT}
+{('· ' + html.escape(note)) if note else ''}</p>
+
+<div class="kpis">
+  <div class="kpi"><b>{online}{kpi_expect}</b><span>在线 / 预期（含 A）</span></div>
+  <div class="kpi"><b>{total_workers}</b><span>Worker 进程</span></div>
+  <div class="kpi"><b>{total_done:,}</b><span>本次运行处理</span></div>
+  <div class="kpi"><b>{missing if expect else '—'}</b><span>还没加入</span></div>
+</div>
+
+<h2>计算节点</h2>
+<table><thead><tr><th>节点</th><th>主机名</th><th>IP</th><th>进程</th><th>处理</th>
+<th>状态</th></tr></thead><tbody>{body_rows}</tbody></table>
+
+<h2>{html.escape(head)}</h2>
+<div class="box">
+  <div>{sub}</div>
+  {cmd_html}
+  {f'<p class="sub" style="margin:10px 0 0">{tip}</p>' if tip else ''}
+</div>
+
+<p class="foot">这个页面只读，不改集群状态 · 命令行：<code>{CMD} status</code> /
+<code>{CMD} invite</code> / <code>{CMD} --nodes N</code></p>
+</main></body></html>"""
+
+
 def _print_invite(advertise, total, online=None, hosts=None):
     """打印「发给其他机器的那一条命令」。所有机器共用同一条，节点名自动分配。"""
     hosts = list(hosts or _candidate_hosts(advertise)) or [advertise]
     win, sh = _join_commands(advertise, hosts)
     others = max(total - 1, 0)
+    missing = None if online is None else max(total - online, 0)
     print("", flush=True)
+    if missing == 0:
+        print(f"========== 已全部到齐：{online} / {total} 台（含 A）==========", flush=True)
+        print(f"要加机器：先 {CMD} --nodes {total + 1}，再把新给出的命令发到那台执行", flush=True)
+        print("=" * 60, flush=True)
+        return
     if others == 0:
         print("========== 本次只部署本机 A，不需要发给别的电脑 ==========", flush=True)
-        print(f"以后要加机器：{CMD} invite", flush=True)
+        print(f"以后要加机器：{CMD} --nodes <总台数>（例如 {CMD} --nodes 3）", flush=True)
         print("==========================================================", flush=True)
         return
-    head = f"========== 另外 {others} 台，每台执行一次（命令完全相同）=========="
+    if missing:
+        head = f"========== 还差 {missing} 台：把下面这段原样发给它执行（已加入的不用重跑）=========="
+    else:
+        head = f"========== 另外 {others} 台，每台执行一次（命令完全相同）=========="
     print(head, flush=True)
     win_block = "\n".join("  " + ln for ln in win.splitlines())
     print(f"Windows（PowerShell 蓝色窗口，整段粘贴；会自己挑一个通得上的 A 地址）:\n{win_block}", flush=True)
@@ -1549,8 +1727,10 @@ def _print_invite(advertise, total, online=None, hosts=None):
     print(f"A 的可用地址：{', '.join(hosts)}（局域网优先，Tailscale 只作兜底）", flush=True)
     print("对方整段粘贴即可；同一 Wi-Fi 下不需要 Tailscale，也不需要登录任何账号。", flush=True)
     print("如果是 CMD 黑窗口：先输入 powershell 回车，再粘贴上面的块。", flush=True)
-    print("节点名由 A 按到达顺序自动分配（B、C、D…），对方不用填 IP、口令或名字。", flush=True)
+    print("节点名由 A 按到达顺序自动分配，这台会拿到 "
+          f"{_next_slot_name()}；对方不用填 IP、口令或名字。", flush=True)
     print(f"查看进度：{CMD} status", flush=True)
+    print(f"加机器 / 改台数：{CMD} --nodes <总台数>（例如 {CMD} --nodes 3）", flush=True)
     print("=" * 60, flush=True)
     print("", flush=True)
 
@@ -1811,7 +1991,17 @@ def cmd_up(args):
     advertise = args.advertise or state.get("seed") or _advertise_ip()
     if _seed_alive(advertise):
         _log(f"种子服务已在运行：http://{advertise}:{SEED_PORT}")
-        _print_invite(advertise, int(state.get("expect") or 2), _online_count(advertise))
+        total = int(state.get("expect") or 2)
+        want = int(getattr(args, "nodes", 0) or 0)
+        online = _online_count(advertise)
+        if want:
+            want = max(1, min(want, 99))
+            if online is not None and want < online:
+                _log(f"注意：现在有 {online} 台在跑，改成 {want} 台不会踢掉已加入的机器；"
+                     f"要停某台请在那台执行 {CMD} stop")
+            _set_expect(want)
+            total = want
+        _print_invite(advertise, total, online)
         return
 
     # 先把自己该开的开好，再谈部署；否则后台进程只会把错误写进日志，人看不见
@@ -2251,7 +2441,8 @@ def cmd_status(args):
         workers = st["workers"] if st else info.get("workers", "-")
         _log(f"{name:<12} {str(workers):<6} {proc:<6} {info.get('ip', '-'):<16} {state}")
     if expect and online < expect:
-        _log(f"还差 {expect - online} 台：把 {CMD} invite 给出的命令发给它执行即可")
+        _log(f"还差 {expect - online} 台（下一个节点名 {_next_slot_name()}）："
+             f"把 {CMD} invite 给出的命令发给它执行即可")
 
     # Tailnet 上还没加入集群的设备：分清「Tailscale 没连」和「没执行加入命令」
     joined_ips = {str(info.get("ip") or "") for info in nodes.values()}
@@ -2272,6 +2463,11 @@ def cmd_invite(args):
     state = _load_state()
     advertise = args.advertise or state.get("seed") or _advertise_ip()
     total = int(args.nodes or state.get("expect") or 0)
+    if args.nodes:
+        total = max(1, min(int(args.nodes), 99))
+        _set_expect(total, quiet=True)
+        _log(f"已记录：本次共 {total} 台（含本机 A），加机器就把它加到这个数")
+        state = _load_state()
     if total <= 0:
         total = _ask_count(2)
         state = _load_state()
@@ -2401,6 +2597,9 @@ def main():
     argv = sys.argv[1:]
     known = {"seed", "invite", "up", "down", "install", "join", "doctor", "status",
              "middleware", "stop"}
+    if len(argv) == 1 and argv[0].isdigit():
+        # ./集群 3 = ./集群 --nodes 3：最短写法
+        argv = ["up", "--nodes", argv[0]]
     if not argv:
         # 直接运行 = 后台常驻部署（Homebrew 式：一条命令，不用记 up）
         argv = ["up"]

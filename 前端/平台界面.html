@@ -146,6 +146,29 @@
   .drawer .foot { padding: 12px 18px; border-top: 1px solid #eef1f7; display: flex; gap: 10px; }
   .kv { font-size: 13px; line-height: 1.9; }
   .kv b { color: #7b8494; font-weight: 500; }
+  /* 集群数据页 */
+  .kv-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); column-gap: 22px; }
+  .kv-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); column-gap: 22px; }
+  .cluster-head { border-top: 3px solid #4b6cf5; }
+  /* 集群页表格列多，窄屏改为横向滚动，避免表头被压成竖排 */
+  .tab-panel[data-tab="cluster"] .panel { overflow-x: auto; }
+  .tab-panel[data-tab="cluster"] .panel table { min-width: 640px; }
+  .cluster-toolbar { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .cluster-toolbar h2 { margin: 0 0 4px; }
+  .cluster-alert { border-radius: 8px; padding: 10px 12px; font-size: 13px; line-height: 1.7; margin-bottom: 10px; }
+  .cluster-alert.danger { background: #fff2f0; border: 1px solid #ffb3ab; color: #a8071a; }
+  .cluster-alert.warn { background: #fff8e6; border: 1px solid #ffe0a3; color: #8a5a00; }
+  .cluster-alert code { background: rgba(0,0,0,.06); border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+  .cluster-errors { font-size: 12px; color: #8a5a00; background: #fffdf5; border: 1px dashed #ffe0a3; border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; }
+  .cluster-errors summary { cursor: pointer; font-weight: 600; }
+  .cluster-errors ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.7; }
+  .tiny { font-size: 12px; color: #96a0b2; font-weight: 400; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  /* 长 ID（请求号 / 订单号）只显示一行，悬停可看全文 */
+  .ellipsis { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ellipsis-wide { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .num-warn { color: #b4701a; }
+  .sub-inline { font-size: 12px; color: #96a0b2; font-weight: 400; margin-left: 6px; }
   .msg { padding: 8px 11px; border-radius: 10px; margin-bottom: 8px; font-size: 13px; max-width: 86%; white-space: pre-wrap; word-break: break-word; }
   .msg.user { background: #eef1f7; }
   
@@ -228,6 +251,7 @@
     
     <div class="alert-banner" id="alertBanner"></div>
     <section data-tab="overview" class="tab-panel"></section>
+    <section data-tab="cluster" class="tab-panel" hidden></section>
     <section data-tab="arbitration" class="tab-panel" hidden></section>
     <section data-tab="merchants" class="tab-panel" hidden></section>
     <section data-tab="applications" class="tab-panel" hidden></section>
@@ -267,6 +291,7 @@ const API_ORIGIN = (function(){
 const API = API_ORIGIN + '/api/platform';
 const TABS = [
   ['overview', '总览'],
+  ['cluster', '集群数据'],
   ['arbitration', '仲裁处理'],
   ['merchants', '商家管理'],
   ['applications', '商户审核'],
@@ -353,6 +378,7 @@ async function doLogin() {
   }
 }
 function doLogout(silent) {
+  stopClusterAuto();
   if (TOKEN) { fetch(API + '/logout', { method: 'POST', headers: { 'Authorization': 'Bearer ' + TOKEN } }).catch(() => {}); }
   TOKEN = ''; ADMIN = null;
   localStorage.removeItem('platform_token');
@@ -392,10 +418,12 @@ function renderTabs() {
 }
 async function switchTab(key) {
   currentTab = key;
+  stopClusterAuto();
   document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.key === key));
   document.querySelectorAll('.tab-panel').forEach(p => { p.hidden = p.dataset.tab !== key; });
   const loaders = {
-    overview: loadOverview, arbitration: loadArbitration, merchants: loadMerchants,
+    overview: loadOverview, cluster: loadCluster,
+    arbitration: loadArbitration, merchants: loadMerchants,
     applications: loadApplications, audit: loadAuditLogs,
     products: loadProducts, users: loadUsers, analytics: loadAnalytics,
     conversations: loadConversations,
@@ -610,6 +638,293 @@ async function loadOverview(box) {
   panel(box, `<div class="cards">${cards.map(([t, n]) =>
     `<div class="card${t === '仲裁待处理' && Number(n) > 0 ? ' card-alert' : ''}"><div class="label">${t}</div><div class="num">${n}</div></div>`
   ).join('')}</div>`);
+}
+
+/* ---------------- 集群数据 ---------------- */
+const CLUSTER_REFRESH_MS = 5000;
+let clusterTimer = null;
+let clusterAuto = true;
+let clusterLoading = false;
+
+function stopClusterAuto() {
+  if (clusterTimer) { clearInterval(clusterTimer); clusterTimer = null; }
+}
+function fmtAgo(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '—';
+  const sec = Math.max(0, Math.floor(Date.now() / 1000 - n));
+  if (sec < 5) return '刚刚';
+  if (sec < 60) return sec + ' 秒前';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分钟前';
+  if (sec < 86400) return Math.floor(sec / 3600) + ' 小时前';
+  return Math.floor(sec / 86400) + ' 天前';
+}
+function fmtClock(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '—';
+  const d = new Date(n * 1000);
+  const p = x => String(x).padStart(2, '0');
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+function fmtIdle(ms) {
+  const n = Number(ms || 0);
+  if (!n) return '—';
+  if (n < 1000) return n + ' 毫秒';
+  if (n < 60000) return (n / 1000).toFixed(1) + ' 秒';
+  if (n < 3600000) return Math.floor(n / 60000) + ' 分钟';
+  return Math.floor(n / 3600000) + ' 小时';
+}
+function num(n) { return Number(n || 0).toLocaleString('zh-CN'); }
+function orderStatusText(s) {
+  return ({ pending_shipment: '待发货', shipped: '待收货', completed: '已完成', cancelled: '已取消' })[s] || (s || '—');
+}
+function reqStatusTag(s) {
+  const map = { done: 'ok', failed: 'danger', processing: 'warn', queued: '' };
+  const cls = map[s] != null ? map[s] : '';
+  return '<span class="tag ' + cls + '">' + esc(s || 'unknown') + '</span>';
+}
+function nodeStateTag(n) {
+  if (n.online && n.workers > 0) return '<span class="tag ok">运行中</span>';
+  if (n.online && n.workers === 0) return '<span class="tag warn">未跑 Worker</span>';
+  if (n.joined_at) return '<span class="tag danger">已掉线</span>';
+  return '<span class="tag">未上线</span>';
+}
+
+async function loadCluster(box) {
+  stopClusterAuto();
+  await renderCluster(true);
+  if (clusterAuto && currentTab === 'cluster') {
+    clusterTimer = setInterval(() => renderCluster(false), CLUSTER_REFRESH_MS);
+  }
+}
+function toggleClusterAuto() {
+  clusterAuto = !clusterAuto;
+  stopClusterAuto();
+  const btn = document.getElementById('clusterAutoBtn');
+  if (btn) btn.textContent = '自动刷新：' + (clusterAuto ? '开' : '关');
+  if (clusterAuto && currentTab === 'cluster') {
+    clusterTimer = setInterval(() => renderCluster(false), CLUSTER_REFRESH_MS);
+  }
+}
+async function refreshCluster() { await renderCluster(false); }
+
+async function renderCluster(initial) {
+  const box = document.querySelector('.tab-panel[data-tab="cluster"]');
+  if (!box) return;
+  if (!initial && document.hidden) return;   // 后台标签页不刷，省请求
+  if (clusterLoading) return;
+  clusterLoading = true;
+  if (initial) box.innerHTML = '<div class="empty">正在读取集群数据…</div>';
+  try {
+    const d = await api('/cluster?limit=20&stock_limit=100');
+    if (currentTab !== 'cluster') return;
+    const y = window.scrollY;
+    box.innerHTML = clusterHtml(d);
+    window.scrollTo(0, y);
+  } catch (e) {
+    if (initial) box.innerHTML = '<div class="empty">集群数据读取失败：' + esc(e.message) + '</div>';
+  } finally {
+    clusterLoading = false;
+  }
+}
+
+function clusterHtml(d) {
+  const ns = d.node_summary || {};
+  const q = d.queue || {};
+  const rq = (d.requests || {}).counts || {};
+  const st = d.stock || {};
+  const od = d.orders || {};
+  const cfg = d.config || {};
+  const expect = Number(ns.expected || 0);
+  const online = Number(ns.online || 0);
+  const inFlight = Number(rq.queued || 0) + Number(rq.processing || 0);
+
+  const alerts = [];
+  if (cfg.redis_ok === false) {
+    alerts.push('<div class="cluster-alert danger"><b>集群 Redis 连不上</b>：' + esc(cfg.redis_url || '') +
+      '<br>' + esc(cfg.redis_error || '') +
+      '<br>节点心跳、队列、实时库存都读不到。先在 A 上确认 Redis 容器：<code>./集群 middleware</code>；' +
+      '后端不在 A 上时用 <code>KB_DIST_REDIS_URL</code> 指向 A。</div>');
+  }
+  if (expect && online < expect) {
+    alerts.push('<div class="cluster-alert warn"><b>节点未齐</b>：在线 ' + online + ' / 预期 ' + expect +
+      ' 台，还差 ' + (expect - online) + ' 台。在 A 上执行 <code>./集群 invite</code> 重新取加入命令。</div>');
+  }
+  if (Number(q.pending || 0) > 0) {
+    alerts.push('<div class="cluster-alert warn"><b>队列有 ' + num(q.pending) + ' 条未确认</b>：' +
+      (q.oldest_pending_idle_ms ? '最老一条已闲置 ' + fmtIdle(q.oldest_pending_idle_ms) + '，' : '') +
+      '可能是 Worker 在处理或节点掉线，超过 60 秒会由其他节点自动接管。</div>');
+  }
+  if ((d.errors || []).length) {
+    alerts.push('<details class="cluster-errors"><summary>有 ' + d.errors.length +
+      ' 条读取告警（不影响其它数据）</summary><ul>' +
+      d.errors.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul></details>');
+  }
+
+  const cards = [
+    ['在线节点', online + (expect ? ' / ' + expect : '')],
+    ['Worker 进程', num(ns.workers)],
+    ['本次运行处理', num(ns.processed) + (ns.rate_per_min != null ? '<span class="sub-inline">' + ns.rate_per_min + ' 单/分</span>' : '')],
+    ['队列待确认', num(q.pending)],
+    ['请求在途', num(inFlight)],
+    ['今日订单', num(od.today)],
+  ];
+
+  const nodeRows = (d.nodes || []).map(n => `<tr>
+    <td><b>${esc(n.name)}</b></td>
+    <td>${esc(n.role || '')}</td>
+    <td>${esc(n.hostname || '—')}</td>
+    <td>${esc(n.ip || '—')}</td>
+    <td>${n.workers}</td>
+    <td>${num(n.processed)}</td>
+    <td>${n.last_seen ? fmtAgo(n.last_seen) : '—'}</td>
+    <td>${nodeStateTag(n)}${n.note ? '<div class="tiny">' + esc(n.note) + '</div>' : ''}</td>
+  </tr>`).join('');
+
+  const nodeOnline = {};
+  (d.nodes || []).forEach(n => { nodeOnline[n.name] = !!n.online; });
+
+  const consumerRows = (q.consumers || []).length
+    ? q.consumers.map(c => {
+        const owner = String(c.name || '').split('-')[0];
+        const ownerOnline = !!nodeOnline[owner];
+        return `<tr>
+        <td class="mono">${esc(c.name)}</td>
+        <td>${num(c.pending)}</td>
+        <td>${fmtIdle(c.idle_ms)}</td>
+        <td>${ownerOnline ? '<span class="tag ok">节点在线</span>' : '<span class="tag">历史残留</span>'}</td>
+      </tr>`;
+      }).join('')
+    : '<tr><td colspan="4" class="empty">暂无消费者（Worker 都停了）</td></tr>';
+
+  const queuePanel = `<div class="panel">
+    <h2>订单队列</h2>
+    <div class="kv kv-4">
+      <div><b>后端：</b>${esc(q.backend || '—')}</div>
+      <div><b>Stream：</b>${esc(q.stream || '—')}</div>
+      <div><b>消费组：</b>${esc(q.group || '—')}</div>
+      <div><b>消息长度：</b>${num(q.length)} <span class="tiny">（含已确认）</span></div>
+      <div><b>待确认：</b>${q.pending ? '<span class="tag warn">' + num(q.pending) + '</span>' : '<span class="tag ok">0</span>'}</div>
+      <div><b>未投递：</b>${q.lag == null ? '—' : num(q.lag)}</div>
+      <div><b>最老未确认：</b>${fmtIdle(q.oldest_pending_idle_ms)}</div>
+      <div><b>队列状态：</b>${q.exists === false ? '<span class="tag">尚未创建</span>' : '<span class="tag ok">正常</span>'}</div>
+    </div>
+    <table style="margin-top:10px"><thead><tr><th>消费者（节点 · 进程）</th><th>待确认</th><th>空闲</th><th>状态</th></tr></thead>
+    <tbody>${consumerRows}</tbody></table>
+  </div>`;
+
+  const reqItems = (d.requests || {}).items || [];
+  const reqRows = reqItems.length
+    ? reqItems.map(r => `<tr>
+        <td><div class="mono ellipsis" title="${esc(r.request_id)}">${esc(r.request_id)}</div></td>
+        <td>${reqStatusTag(r.status)}</td>
+        <td>${esc(r.user_id || '—')}</td>
+        <td>${r.item_count == null ? '—' : esc(r.item_count)}</td>
+        <td><div class="mono ellipsis" title="${esc((r.order_ids || []).join(', '))}">${(r.order_ids || []).length ? esc(r.order_ids.join(', ')) : '—'}</div></td>
+        <td><div class="ellipsis-wide" title="${esc(r.message || '')}">${esc(r.message || '—')}</div></td>
+        <td>${esc(r.updated_at_text || fmtClock(r.updated_at))}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="7" class="empty">最近没有异步下单请求（或状态已过期）。</td></tr>';
+  const requestPanel = `<div class="panel">
+    <h2>异步下单请求 <span class="tiny">扫描 ${num((d.requests || {}).scanned)} 个状态键${(d.requests || {}).truncated ? '，已截断' : ''}</span></h2>
+    <div class="kv kv-4">
+      <div><b>排队中：</b>${num(rq.queued)}</div>
+      <div><b>处理中：</b>${num(rq.processing)}</div>
+      <div><b>已完成：</b>${num(rq.done)}</div>
+      <div><b>失败：</b>${Number(rq.failed || 0) ? '<span class="tag danger">' + num(rq.failed) + '</span>' : '0'}</div>
+    </div>
+    <table style="margin-top:10px"><thead><tr><th>请求号</th><th>状态</th><th>用户</th><th>件数</th><th>订单号</th><th>说明</th><th>更新时间</th></tr></thead>
+    <tbody>${reqRows}</tbody></table>
+  </div>`;
+
+  const stockRows = (st.items || []).map(s => {
+    const mysqlAvail = Math.max(0, Number(s.mysql_stock || 0) - Number(s.mysql_locked || 0));
+    const diff = s.redis_stock == null ? null : Number(s.redis_stock) - mysqlAvail;
+    const redisCell = s.redis_stock == null
+      ? '<span class="tag">未初始化</span>'
+      : '<b class="' + (diff ? 'num-warn' : '') + '">' + num(s.redis_stock) + '</b>' +
+        (diff ? ' <span class="tiny">(账面 ' + num(mysqlAvail) + '，差 ' + (diff > 0 ? '+' : '') + diff + ')</span>' : '');
+    return `<tr>
+      <td><div class="mono ellipsis" title="${esc(s.sku_id)}">${esc(s.sku_id)}</div></td>
+      <td>${esc(s.sku_name || '—')}</td>
+      <td>${num(s.mysql_stock)}</td>
+      <td>${num(s.mysql_locked)}</td>
+      <td>${num(s.sold)}</td>
+      <td>${redisCell}</td>
+      <td>${s.reserved ? '<span class="tag warn">' + num(s.reserved) + '</span>' : '0'}</td>
+    </tr>`;
+  }).join('');
+  const stockPanel = `<div class="panel">
+    <h2>库存对照 <span class="tiny">Redis 可售才是下单真正扣减的值；MySQL 为账面</span></h2>
+    ${st.mysql_ok === false ? '<div class="tiny num-warn">MySQL 库存表读取失败，仅显示 Redis 数据。</div>' : ''}
+    <table><thead><tr><th>SKU</th><th>规格</th><th>账面库存</th><th>锁定</th><th>已售</th><th>Redis 可售</th><th>预占中</th></tr></thead>
+    <tbody>${stockRows || '<tr><td colspan="7" class="empty">暂无库存记录。</td></tr>'}</tbody></table>
+    ${st.total > (st.items || []).length ? '<div class="tiny">共 ' + num(st.total) + ' 个 SKU，仅显示前 ' + (st.items || []).length + ' 个。</div>' : ''}
+  </div>`;
+
+  const statusTags = (od.status_counts || []).map(s =>
+    '<span class="tag ok" style="margin-right:6px">' + esc(orderStatusText(s.status)) + ' ' + num(s.count) + '</span>'
+  ).join('');
+  const orderRows = (od.recent || []).map(o => `<tr>
+    <td><div class="mono ellipsis" title="${esc(o.id)}">${esc(o.id)}</div></td>
+    <td><div class="ellipsis" title="${esc(o.goodsname || '')}">${esc(o.goodsname || '—')}</div></td>
+    <td>${num(o.quantity)}</td>
+    <td style="white-space:nowrap">${money(Number(o.price || 0) * Number(o.quantity || 0))}</td>
+    <td>${esc(o.name || o.user_id || '—')}</td>
+    <td style="white-space:nowrap">${esc(orderStatusText(o.order_status))}${o.pay_status === 'unpaid' ? ' <span class="tag warn">未支付</span>' : ''}</td>
+    <td style="white-space:nowrap">${esc(o.create_time || '')}</td>
+  </tr>`).join('');
+  const orderPanel = `<div class="panel">
+    <h2>订单汇总</h2>
+    <div class="kv kv-4">
+      <div><b>订单总数：</b>${num(od.total)}</div>
+      <div><b>今日新增：</b>${num(od.today)}</div>
+      <div><b>订单总额：</b>${money(od.amount)}</div>
+      <div><b>未支付：</b>${num(od.unpaid)}</div>
+    </div>
+    <div style="margin:10px 0 4px">${statusTags || '<span class="tiny">暂无状态分布。</span>'}</div>
+    <table><thead><tr><th>订单号</th><th>商品</th><th>数量</th><th>金额</th><th>顾客</th><th>状态</th><th>下单时间</th></tr></thead>
+    <tbody>${orderRows || '<tr><td colspan="7" class="empty">暂无订单。</td></tr>'}</tbody></table>
+  </div>`;
+
+  const configPanel = `<div class="panel">
+    <h2>集群配置 <span class="tiny">口令已脱敏</span></h2>
+    <div class="kv kv-2">
+      <div><b>种子地址：</b>${esc(cfg.seed || '—')} ${cfg.seed_ok ? '<span class="tag ok">服务在线</span>' : '<span class="tag">种子服务未运行</span>'}</div>
+      <div><b>预期台数：</b>${expect || '—'}</div>
+      <div><b>队列后端：</b>${esc(cfg.backend || '—')}</div>
+      <div><b>Redis：</b>${esc(cfg.redis_url || '—')} ${cfg.redis_ok ? '<span class="tag ok">已连接</span>' : '<span class="tag danger">不可达</span>'}${cfg.redis_fallback ? '<div class="tiny num-warn">' + esc(cfg.redis_fallback) + '</div>' : ''}</div>
+      <div><b>MySQL：</b>${esc(cfg.mysql || '—')}</div>
+      <div><b>状态文件：</b>${cfg.state_file ? '已读取' : '未生成'}${cfg.state_updated_at ? '（' + fmtAgo(cfg.state_updated_at) + '更新）' : ''}</div>
+    </div>
+  </div>`;
+
+  return `<div class="panel cluster-head">
+      <div class="cluster-toolbar">
+        <div>
+          <h2>集群总览</h2>
+          <div class="tiny">数据来自 A 上的 Redis 与 MySQL，全集群共用同一份；更新时间 ${esc(d.at_text || fmtClock(d.at))}</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn" id="clusterAutoBtn" onclick="toggleClusterAuto()">自动刷新：${clusterAuto ? '开' : '关'}</button>
+          <button class="btn btn-primary" onclick="refreshCluster()">立即刷新</button>
+        </div>
+      </div>
+      ${alerts.join('')}
+      <div class="cards">${cards.map(([t, n]) =>
+        `<div class="card${t === '队列待确认' && Number(q.pending || 0) > 0 ? ' card-alert' : ''}"><div class="label">${t}</div><div class="num">${n}</div></div>`
+      ).join('')}</div>
+    </div>
+    <div class="panel">
+      <h2>计算节点</h2>
+      <table><thead><tr><th>节点</th><th>角色</th><th>主机名</th><th>IP</th><th>进程</th><th>累计处理</th><th>最后心跳</th><th>状态</th></tr></thead>
+      <tbody>${nodeRows || '<tr><td colspan="8" class="empty">暂无节点信息。</td></tr>'}</tbody></table>
+    </div>
+    ${queuePanel}
+    ${requestPanel}
+    ${stockPanel}
+    ${orderPanel}
+    ${configPanel}`;
 }
 
 async function loadArbitration(box) {
