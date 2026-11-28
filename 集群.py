@@ -9,9 +9,9 @@ A（种子节点，只需跑一次）:
 
 任意机器（B / C / D ...）:
     Windows PowerShell:
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing http://100.120.133.27:8899/join.ps1 -OutFile $env:TEMP\\kb-join.ps1; & $env:TEMP\\kb-join.ps1"
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "curl.exe --noproxy * -fsSL http://100.120.133.27:8899/join.ps1 -o $env:TEMP\\kb-join.ps1; & $env:TEMP\\kb-join.ps1"
     macOS / Linux:
-        curl -fsSL http://100.120.133.27:8899/join.sh | sh
+        curl --noproxy '*' -fsSL http://100.120.133.27:8899/join.sh | sh
 
     # 两台机器都只需要这一条，不用装 Python、不用先传文件、不用手填口令。
 
@@ -185,13 +185,25 @@ say() { printf '[集群] %s\n' "$*"; }
 die() { printf '[集群] 失败：%s\n' "$*" >&2; exit 1; }
 
 say "本机加入计算集群，种子节点 $SEED"
+say "系统：$(uname -s 2>/dev/null || echo unknown) $(uname -m 2>/dev/null || echo '')"
 
-command -v docker >/dev/null 2>&1 || die "未找到 docker，请先安装并启动 Docker"
-docker info >/dev/null 2>&1 || die "Docker 未运行，请先启动 Docker"
+# 集群通信走 Tailnet，必须绕开系统代理/梯子（梯子不认识 100.x 地址）
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+
+# 容器运行时：docker 优先，其次 podman / nerdctl（Linux 常见）
+RT=''
+for c in docker podman nerdctl; do
+  if command -v "$c" >/dev/null 2>&1; then RT="$c"; break; fi
+done
+if [ -z "$RT" ]; then
+  die "未找到容器运行时。本机需要 Docker 或 podman；手机/平板系统（鸿蒙、iOS、Android）无法运行容器，不能承担计算任务。"
+fi
+say "容器运行时：$RT"
+$RT info >/dev/null 2>&1 || die "$RT 未运行，请先启动（Linux: sudo systemctl start docker 或 podman）"
 
 ENVFILE=$(mktemp)
 if command -v curl >/dev/null 2>&1; then
-  curl -fsS "$SEED/env" -o "$ENVFILE" || die "连不上种子节点（检查 Tailscale 与 A 上的 seed 是否在运行）"
+  curl --noproxy '*' -fsS "$SEED/env" -o "$ENVFILE" || die "连不上种子节点（检查 Tailscale 与 A 上的 seed 是否在运行）"
 else
   wget -qO "$ENVFILE" "$SEED/env" || die "连不上种子节点（检查 Tailscale 与 A 上的 seed 是否在运行）"
 fi
@@ -214,24 +226,24 @@ NODE="${KB_NODE_NAME:-$(hostname 2>/dev/null || echo node)}"
 WORKERS="${KB_DIST_WORKERS:-4}"
 say "节点=$NODE 进程=$WORKERS MySQL=$DB_HOST Redis=$REDIS_URL"
 
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+if ! $RT image inspect "$IMAGE" >/dev/null 2>&1; then
   say "首次加入：下载 Worker 镜像（约 47MB）..."
   TAR="${TMPDIR:-/tmp}/kb-worker.tar"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS "$SEED/image" -o "$TAR" || die "镜像下载失败"
+    curl --noproxy '*' -fsS "$SEED/image" -o "$TAR" || die "镜像下载失败"
   else
     wget -qO "$TAR" "$SEED/image" || die "镜像下载失败"
   fi
   say "加载镜像 ..."
-  docker load -i "$TAR" >/dev/null || die "docker load 失败"
+  $RT load -i "$TAR" >/dev/null || die "$RT load 失败"
   rm -f "$TAR"
 else
   say "本地已有 Worker 镜像，跳过下载"
 fi
 
-docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+$RT rm -f "$CONTAINER" >/dev/null 2>&1 || true
 say "启动 Worker 容器 ..."
-docker run -d --name "$CONTAINER" --restart unless-stopped \
+$RT run -d --name "$CONTAINER" --restart unless-stopped \
   -e "KB_DB_HOST=$DB_HOST" -e "KB_DB_PORT=$DB_PORT" \
   -e "KB_DB_USER=$DB_USER" -e "KB_DB_PASSWORD=$DB_PASS" -e "KB_DB_NAME=$DB_NAME" \
   -e "KB_DIST_REDIS_URL=$REDIS_URL" -e "KB_DIST_KAFKA_BROKERS=$KAFKA" \
@@ -240,30 +252,38 @@ docker run -d --name "$CONTAINER" --restart unless-stopped \
   "$IMAGE" >/dev/null || die "容器启动失败"
 
 sleep 6
-RUNNING=$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || echo false)
+RUNNING=$($RT inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || echo false)
 if [ "$RUNNING" != "true" ]; then
   say "容器未能保持运行，最近日志："
-  docker logs --tail 40 "$CONTAINER" 2>&1 || true
-  die "Worker 启动后退出。常见原因：A 的 MySQL 未放行、Redis/Kafka 不可达、口令错误。"
+  $RT logs --tail 40 "$CONTAINER" 2>&1 || true
+  die "Worker 启动后退出。常见原因：A 的 MySQL 未放行、Redis/Kafka 不可达、口令错误、梯子劫持了 Tailnet 流量。"
 fi
 say "容器运行中，最近日志："
-docker logs --tail 12 "$CONTAINER" 2>&1 || true
+$RT logs --tail 12 "$CONTAINER" 2>&1 || true
 
 BODY=$(printf '{"name":"%s","workers":%s,"hostname":"%s"}' "$NODE" "$WORKERS" "$(hostname 2>/dev/null || echo unknown)")
 if command -v curl >/dev/null 2>&1; then
-  curl -fsS -X POST "$SEED/nodes" -H 'Content-Type: application/json' -d "$BODY" >/dev/null 2>&1 \
+  curl --noproxy '*' -fsS -X POST "$SEED/nodes" -H 'Content-Type: application/json' -d "$BODY" >/dev/null 2>&1 \
     && say "节点已注册到种子服务" || say "警告：节点注册失败（不影响 Worker 运行）"
 fi
 
-say "完成。实时日志：docker logs -f kb-order-worker"
-say "停止本机计算：docker rm -f kb-order-worker"
+say "完成。实时日志：$RT logs -f kb-order-worker"
+say "停止本机计算：$RT rm -f kb-order-worker"
 """
+
 
 JOIN_PS1 = r"""# 商城计算节点一键加入脚本（由 A 的 seed 服务动态生成）
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Seed = '__SEED__'
 $Container = 'kb-order-worker'
+
+# 集群通信走 Tailnet，必须绕开系统代理/梯子（梯子不认识 100.x 地址）
+$env:HTTP_PROXY = ''
+$env:HTTPS_PROXY = ''
+$env:ALL_PROXY = ''
+$env:NO_PROXY = '*'
+try { [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy } catch { }
 
 function Info([string]$m) { Write-Host "[集群] $m" -ForegroundColor Cyan }
 function Warn([string]$m) { Write-Host "[集群] $m" -ForegroundColor Yellow }
@@ -567,10 +587,11 @@ def cmd_seed(args):
     print("", flush=True)
     _log(f"种子服务已启动：{base}（Ctrl+C 停止，已加入的节点不受影响）")
     print("\n========== 其他机器只需执行这一条命令 ==========", flush=True)
-    print(f"Windows PowerShell:\n  powershell -NoProfile -ExecutionPolicy Bypass -Command "
-          f"\"iwr -UseBasicParsing {base}/join.ps1 -OutFile $env:TEMP\\kb-join.ps1; & $env:TEMP\\kb-join.ps1\"",
-          flush=True)
-    print(f"macOS / Linux:\n  curl -fsSL {base}/join.sh | sh", flush=True)
+    print(f"Windows PowerShell（已带 --noproxy，挂梯子也能用）:\n"
+          f"  powershell -NoProfile -ExecutionPolicy Bypass -Command "
+          f"\"curl.exe --noproxy * -fsSL {base}/join.ps1 -o $env:TEMP\\kb-join.ps1; "
+          f"& $env:TEMP\\kb-join.ps1\"", flush=True)
+    print(f"macOS / Linux:\n  curl --noproxy '*' -fsSL {base}/join.sh | sh", flush=True)
     print(f"查看节点：python 集群.py status --seed {advertise}", flush=True)
     if ctx.share_password:
         print("\n提示：/env 会下发数据库口令，仅供 Tailnet 内部使用；"
@@ -588,9 +609,13 @@ def cmd_seed(args):
 # join：任意机器加入（有 Python 时可用；无 Python 用 /join.ps1 或 /join.sh）
 # --------------------------------------------------------------------------
 
+# 集群通信走 Tailnet，必须绕开系统代理（梯子不认识 100.x 的 Tailnet 地址）
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _http_get(url, timeout=15):
     req = urllib.request.Request(url, headers={"User-Agent": "kb-cluster/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _OPENER.open(req, timeout=timeout) as resp:
         return resp.read()
 
 
@@ -599,7 +624,7 @@ def _http_post(url, data):
     req = urllib.request.Request(url, data=body,
                                  headers={"Content-Type": "application/json"},
                                  method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with _OPENER.open(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
