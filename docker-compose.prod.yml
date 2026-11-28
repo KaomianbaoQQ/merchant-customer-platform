@@ -73,6 +73,9 @@ services:
       dockerfile: Dockerfile
     image: testmall-app:${APP_TAG:-latest}
     restart: unless-stopped
+    # 优雅停机：给 gunicorn 20 秒把进行中的请求跑完，别把下单/退款切在半路。
+    # Docker 默认 10 秒就 SIGKILL，会把长事务直接打断。
+    stop_grace_period: 30s
     depends_on:
       mysql:
         condition: service_healthy
