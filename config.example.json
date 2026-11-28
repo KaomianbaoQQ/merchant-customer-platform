@@ -20,7 +20,16 @@
     "_说明": "IP 风险判定。mode=observe 只记录不拦截，确认误杀率后改 enforce；白名单含本机/内网，仿真压测不受影响。",
     "enabled": true,
     "mode": "observe",
-    "whitelist": ["127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"],
+    "whitelist": [
+      "127.0.0.0/8",
+      "::1",
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "169.254.0.0/16",
+      "fc00::/7",
+      "fe80::/10"
+    ],
     "blacklist": [],
     "block_proxy": false,
     "query_ip": true,
@@ -37,10 +46,13 @@
     "cleanup_interval_seconds": 30
   },
   "distributed": {
-    "_说明": "分布式订单 POC。bypass_access_control=true 时该高频入口跳过 IP 判定/限流/审计，生产环境务必关闭；redis_url/kafka_brokers 可用 KB_DIST_REDIS_URL、KB_DIST_KAFKA_BROKERS 覆盖。",
+    "_说明": "分布式订单 POC。bypass_access_control=true 时该高频入口跳过 IP 判定/限流/审计，生产环境务必关闭。backend=redis 时队列走 Redis Streams（复用库存所在的 Redis，不需要 Kafka）；改成 kafka 才使用 kafka_brokers。redis_url/kafka_brokers 可用 KB_DIST_REDIS_URL、KB_DIST_KAFKA_BROKERS 覆盖。",
     "enabled": true,
+    "backend": "redis",
     "redis_url": "redis://127.0.0.1:6379/0",
-    "kafka_brokers": ["127.0.0.1:9092"],
+    "kafka_brokers": [
+      "127.0.0.1:9092"
+    ],
     "topic": "poc.orders",
     "consumer_group": "poc-order-workers",
     "auto_offset_reset": "earliest",

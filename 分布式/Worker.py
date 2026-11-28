@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""异步订单 Worker：从 Kafka 拉取请求并落库到 MySQL。
+"""异步订单 Worker：从消息队列拉取请求并落库到 MySQL。
 
 用法：
     .venv/bin/python 分布式/Worker.py --workers 8
 
-每个 Worker 进程属于同一个 Kafka 消费组，消息按分区分配给不同进程。
-一次 poll 拿到的一批消息全部处理完才提交位点；单个消息失败会写入状态并回滚
+队列默认是 Redis Streams（KB_DIST_BACKEND=redis），也可以切 Kafka。
+每个 Worker 进程属于同一个消费组，消息按分区分摊到不同进程。
+一次 poll 拿到的一批消息全部处理完才确认；单个消息失败会写入状态并回滚
 Redis 预占，不会阻塞后续消息。
 """
 import argparse
@@ -52,14 +53,14 @@ def prepare():
         print(f"[worker] {msg}", flush=True)
         return count
 
-    return _retry(_once, label="连接 MySQL/初始化")
+    return _retry(_once, label="连接 MySQL / Redis 并初始化")
 
 
 def handle(payload, owner=""):
     """处理一条异步订单请求。返回处理结果字符串。
 
-    owner 为持有抢占锁的节点标识；多节点部署时必须传入，避免 Kafka
-    rebalance 后同一 request_id 被两个节点同时落库。
+    owner 为持有抢占锁的节点标识；多节点部署时必须传入，避免消费组重平衡后
+    同一 request_id 被两个节点同时落库。
     """
     from 售后.order import create_checkout_orders
 
@@ -110,11 +111,12 @@ def run(worker_id, node_name=None):
     cfg = settings()
     node = str(node_name or os.environ.get("KB_DIST_NODE_NAME") or socket.gethostname()).strip()
     owner = f"{node}-{worker_id}"
-    consumer = 消息.consumer()
+    consumer = 消息.consumer(owner)
     total = 0
     started = time.time()
     last_beat = 0.0
-    print(f"[{owner}] 已加入消费组 {cfg['consumer_group']}", flush=True)
+    print(f"[{owner}] 已加入消费组 {cfg['consumer_group']}"
+          f"（后端 {消息.backend()}，队列 {cfg['topic']}）", flush=True)
     状态.heartbeat(node, worker_id, processed=0)
     last_beat = time.time()
     try:

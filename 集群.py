@@ -15,9 +15,11 @@ A（种子节点，只需跑一次）:
 
     # 两台机器都只需要这一条，不用装 Python、不用先传文件、不用手填口令。
 
+集群状态（库存/锁/订单状态/队列）全部在 A 的 Redis 上，B/C/D 只是算力，关机不影响集群。
 运维:
     python 集群.py status --seed 100.120.133.27   # 查看在线计算节点
-    python 集群.py doctor --seed 100.120.133.27   # 诊断到 Redis/Kafka/MySQL 的连通性
+    python 集群.py middleware                     # 查看/启动 A 上的 Redis
+    python 集群.py doctor --seed 100.120.133.27   # 诊断到 Redis/MySQL 的连通性
     python 集群.py stop                            # 停止本机 Worker
 
 原理:
@@ -54,6 +56,12 @@ IMAGE_TAR = ROOT / "B节点计算交付包" / "Worker镜像.tar"
 SEED_PORT = int(os.environ.get("KB_CLUSTER_PORT", "8899"))
 CONTAINER = "kb-order-worker"
 IMAGE_NAME = os.environ.get("KB_IMAGE_NAME", "kb-order-worker:latest")
+# 集群状态（库存/抢占锁/订单状态/消息队列）必须落在常开的 A 上，
+# B/C/D 只是临时算力，随时可以关机走人。
+REDIS_CONTAINER = "kb-redis"
+REDIS_IMAGE = os.environ.get("KB_REDIS_IMAGE", "redis:6-alpine")
+REDIS_PORT = int(os.environ.get("KB_REDIS_PORT", "6379"))
+REDIS_VOLUME = "kb-redis-data"
 DB_USER = "poc_worker"
 DEFAULT_ALLOW_HOST = os.environ.get("KB_ALLOW_HOST", "100.%")
 # Worker 建表会执行 CREATE TABLE IF NOT EXISTS / ALTER TABLE ADD COLUMN
@@ -225,6 +233,82 @@ def _verify_mysql_account(password, host):
     return r.returncode == 0, (r.stderr or "").strip()[:200]
 
 
+def _redis_ping(host="127.0.0.1", port=None):
+    """发一次真实 PING，确认 Redis 能应答（端口被监听不等于能用）。"""
+    port = port or REDIS_PORT
+    try:
+        with socket.create_connection((host, port), 3) as s:
+            s.settimeout(3)
+            s.sendall(b"*1\r\n$4\r\nPING\r\n")
+            return b"PONG" in s.recv(128)
+    except Exception:
+        return False
+
+
+def _ensure_local_redis(advertise):
+    """确保 A 本机提供 Redis。
+
+    集群的全部共享状态（库存预占、抢占锁、订单状态、节点心跳、消息队列）
+    都放在这里，因此它不能落在临时机器上。
+    本机已有 Redis 就复用；没有就用容器起一个，开启 AOF，重启不丢预占。
+    """
+    if _redis_ping():
+        _log(f"本机 Redis 已在运行（127.0.0.1:{REDIS_PORT}），直接复用")
+        return
+
+    # 端口被占但 PING 不通：多半是设了密码的 Redis，不能再起一个抢端口
+    try:
+        socket.create_connection(("127.0.0.1", REDIS_PORT), 2).close()
+        raise RuntimeError(
+            f"本机 {REDIS_PORT} 端口已被占用，但无密码 PING 不通（可能设了密码）。"
+            f"请用 --redis-url redis://:<口令>@<主机>:{REDIS_PORT}/0 指定它")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+    if not _docker_ok():
+        raise RuntimeError("本机没有可用的 Redis，也没有 docker —— 集群需要一台常开的 Redis")
+
+    r = _run(["docker", "inspect", "-f", "{{.State.Running}}", REDIS_CONTAINER],
+             check=False, capture=True, quiet=True)
+    if r.returncode == 0:
+        if r.stdout.strip() != "true":
+            _log(f"Redis 容器 {REDIS_CONTAINER} 已存在但未运行，正在启动 ...")
+            _run(["docker", "start", REDIS_CONTAINER], capture=True)
+    else:
+        _log("在 A 上启动 Redis 容器（库存 / 锁 / 订单状态 / 消息队列共用）...")
+        _run(["docker", "run", "-d", "--name", REDIS_CONTAINER,
+              "--restart", "unless-stopped",
+              "-p", f"{REDIS_PORT}:6379",
+              "-v", f"{REDIS_VOLUME}:/data",
+              REDIS_IMAGE, "redis-server",
+              "--appendonly", "yes",
+              "--maxmemory", "512mb",
+              "--maxmemory-policy", "noeviction"])
+
+    for _ in range(20):
+        if _redis_ping():
+            _log(f"Redis 就绪：{advertise}:{REDIS_PORT}")
+            return
+        time.sleep(1)
+    logs = _run(["docker", "logs", "--tail", "20", REDIS_CONTAINER],
+                check=False, capture=True)
+    print((logs.stdout or "") + (logs.stderr or ""), flush=True)
+    raise RuntimeError("Redis 启动后仍无响应，请检查 docker logs " + REDIS_CONTAINER)
+
+
+def _ensure_remote_redis(url):
+    """使用外部 Redis 时先验活：seed 起来了但 Worker 全连不上，是最难查的故障。"""
+    parsed = urllib.parse.urlsplit(url if "://" in url else "redis://" + url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or REDIS_PORT
+    if not _redis_ping(host, port):
+        raise RuntimeError(f"外部 Redis {host}:{port} 无响应；"
+                           f"请先启动它，或不传 --redis-url 用 A 本机 Redis")
+    _log(f"外部 Redis 可用：{host}:{port}")
+
+
 def _ensure_image():
     """确保 Worker 镜像存在；不存在则构建。"""
     if not _docker_ok():
@@ -283,9 +367,11 @@ DB_USER=$(get KB_DB_USER)
 DB_PASS=$(get KB_DB_PASSWORD)
 DB_NAME=$(get KB_DB_NAME)
 REDIS_URL=$(get KB_DIST_REDIS_URL)
+BACKEND=$(get KB_DIST_BACKEND)
 KAFKA=$(get KB_DIST_KAFKA_BROKERS)
 TOPIC=$(get KB_DIST_TOPIC)
 GROUP=$(get KB_DIST_CONSUMER_GROUP)
+[ -n "$BACKEND" ] || BACKEND=redis
 [ -n "$IMAGE" ] || die "/env 返回异常，未拿到 KB_IMAGE"
 if [ -z "$DB_PASS" ]; then DB_PASS="${KB_DB_PASSWORD:-}"; fi
 [ -n "$DB_PASS" ] || die "缺少数据库口令，请设置环境变量 KB_DB_PASSWORD 后重试"
@@ -312,8 +398,11 @@ fi
 # 容器出网自检：梯子的 TUN / 全局模式常只放行宿主机进程，
 # 容器经 Docker NAT 出去会被吞掉（宿主机 curl 通、容器里不通）。
 REDIS_HP=$(printf '%s' "$REDIS_URL" | sed -e 's#^[A-Za-z0-9+.-]*://##' -e 's#/.*##' -e 's#.*@##')
-KAFKA_HP=$(printf '%s' "$KAFKA" | sed -e 's/,.*//' -e 's#.*@##')
-TARGETS="redis=$REDIS_HP,mysql=$DB_HOST:$DB_PORT,kafka=$KAFKA_HP"
+TARGETS="redis=$REDIS_HP,mysql=$DB_HOST:$DB_PORT"
+if [ "$BACKEND" = "kafka" ] && [ -n "$KAFKA" ]; then
+  KAFKA_HP=$(printf '%s' "$KAFKA" | sed -e 's/,.*//' -e 's#.*@##')
+  TARGETS="$TARGETS,kafka=$KAFKA_HP"
+fi
 PROBE_B64='__PROBE_B64__'
 PROBE_CODE='import base64,os;exec(base64.b64decode(os.environ["KB_PROBE_B64"]).decode())'
 probe() {
@@ -322,7 +411,7 @@ probe() {
     "$IMAGE" -c "$PROBE_CODE" 2>&1
 }
 NETMODE=bridge
-say "自检：容器能否访问 Redis / Kafka / MySQL ..."
+say "自检：容器能否访问 Redis / MySQL ..."
 if probe bridge; then
   say "自检通过（bridge 网络）"
 elif probe host; then
@@ -330,13 +419,13 @@ elif probe host; then
   say "bridge 不通但 host 通：已自动切换 host 网络（绕过梯子对容器流量的劫持）"
 else
   say "容器在 bridge 与 host 两种网络下都连不上集群，逐项检查："
-  say "  1) 中间件是否在运行：Redis 6379 / Kafka 9092 所在机器执行 docker ps"
-  say "  2) 那台机器的防火墙是否放行了本机。只放行 A 的话，其它机器都连不上："
-  say "     Windows（管理员）: New-NetFirewallRule -DisplayName KB-Cluster-Allow-Tailnet -Direction Inbound -Protocol TCP -LocalPort 6379,9092,3306 -RemoteAddress 100.64.0.0/10 -Action Allow"
-  say "     Linux: sudo ufw allow from 100.64.0.0/10 to any port 6379,9092 proto tcp"
+  say "  1) A 上的 Redis 与 MySQL 是否在运行：在 A 执行 docker ps"
+  say "  2) A 的防火墙是否放行了本机。只放行某一台的话，其它机器都连不上："
+  say "     Windows（管理员）: New-NetFirewallRule -DisplayName KB-Cluster-Allow-Tailnet -Direction Inbound -Protocol TCP -LocalPort 6379,3306 -RemoteAddress 100.64.0.0/10 -Action Allow"
+  say "     Linux: sudo ufw allow from 100.64.0.0/10 to any port 6379 proto tcp"
   say "  3) 梯子 TUN/全局模式：给 Tailnet 加直连规则，Clash 示例 IP-CIDR,100.64.0.0/10,DIRECT"
   say "  4) 本机 Docker 不支持 host 网络时，只能靠第 2、3 条解决"
-  die "容器无法访问 Redis / Kafka / MySQL"
+  die "容器无法访问 Redis / MySQL"
 fi
 
 $RT rm -f "$CONTAINER" >/dev/null 2>&1 || true
@@ -344,7 +433,8 @@ say "启动 Worker 容器 ..."
 $RT run -d --name "$CONTAINER" --restart unless-stopped --network "$NETMODE" \
   -e "KB_DB_HOST=$DB_HOST" -e "KB_DB_PORT=$DB_PORT" \
   -e "KB_DB_USER=$DB_USER" -e "KB_DB_PASSWORD=$DB_PASS" -e "KB_DB_NAME=$DB_NAME" \
-  -e "KB_DIST_REDIS_URL=$REDIS_URL" -e "KB_DIST_KAFKA_BROKERS=$KAFKA" \
+  -e "KB_DIST_REDIS_URL=$REDIS_URL" -e "KB_DIST_BACKEND=$BACKEND" \
+  -e "KB_DIST_KAFKA_BROKERS=$KAFKA" \
   -e "KB_DIST_TOPIC=$TOPIC" -e "KB_DIST_CONSUMER_GROUP=$GROUP" \
   -e "KB_DIST_NODE_NAME=$NODE" -e "KB_DIST_WORKERS=$WORKERS" \
   "$IMAGE" >/dev/null || die "容器启动失败"
@@ -354,7 +444,7 @@ RUNNING=$($RT inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || echo f
 if [ "$RUNNING" != "true" ]; then
   say "容器未能保持运行，最近日志："
   $RT logs --tail 40 "$CONTAINER" 2>&1 || true
-  die "Worker 启动后退出。常见原因：A 的 MySQL 未放行、Redis/Kafka 不可达、口令错误、梯子劫持了 Tailnet 流量。"
+  die "Worker 启动后退出。常见原因：A 的 MySQL/Redis 未放行、口令错误、梯子劫持了 Tailnet 流量。"
 fi
 say "容器运行中，最近日志："
 $RT logs --tail 12 "$CONTAINER" 2>&1 || true
@@ -442,9 +532,14 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 3.5 容器出网自检（梯子的 TUN / 全局模式常吞掉容器流量）
+$backend = 'redis'
+if ($map.ContainsKey('KB_DIST_BACKEND') -and $map['KB_DIST_BACKEND']) { $backend = $map['KB_DIST_BACKEND'] }
 $redisHp = ($map['KB_DIST_REDIS_URL'] -replace '^[A-Za-z0-9+.-]*://', '' -replace '/.*$', '' -replace '^.*@', '')
-$kafkaHp = (($map['KB_DIST_KAFKA_BROKERS'] -split ',')[0] -replace '^.*@', '')
-$targets = "redis=$redisHp,mysql=$($map['KB_DB_HOST']):$($map['KB_DB_PORT']),kafka=$kafkaHp"
+$targets = "redis=$redisHp,mysql=$($map['KB_DB_HOST']):$($map['KB_DB_PORT'])"
+if ($backend -eq 'kafka' -and $map.ContainsKey('KB_DIST_KAFKA_BROKERS') -and $map['KB_DIST_KAFKA_BROKERS']) {
+    $kafkaHp = (($map['KB_DIST_KAFKA_BROKERS'] -split ',')[0] -replace '^.*@', '')
+    $targets = "$targets,kafka=$kafkaHp"
+}
 $probeB64 = '__PROBE_B64__'
 $probeCode = 'import base64,os;exec(base64.b64decode(os.environ["KB_PROBE_B64"]).decode())'
 function Test-ContainerNet([string]$mode) {
@@ -456,7 +551,7 @@ function Test-ContainerNet([string]$mode) {
     return ($code -eq 0)
 }
 $netMode = 'bridge'
-Info '自检：容器能否访问 Redis / Kafka / MySQL ...'
+Info '自检：容器能否访问 Redis / MySQL ...'
 if (Test-ContainerNet 'bridge') {
     Info '自检通过（bridge 网络）'
 } elseif (Test-ContainerNet 'host') {
@@ -464,12 +559,12 @@ if (Test-ContainerNet 'bridge') {
     Info 'bridge 不通但 host 通：已自动切换 host 网络（绕过梯子对容器流量的劫持）'
 } else {
     Warn '容器在两种网络下都连不上集群，逐项检查：'
-    Warn '  1) 中间件是否在运行：Redis 6379 / Kafka 9092 所在机器执行 docker ps'
-    Warn '  2) 那台机器的防火墙是否放行了本机（只放行 A 的话其它机器都连不上）'
-    Warn '     Windows 管理员: New-NetFirewallRule -DisplayName KB-Cluster-Allow-Tailnet -Direction Inbound -Protocol TCP -LocalPort 6379,9092,3306 -RemoteAddress 100.64.0.0/10 -Action Allow'
+    Warn '  1) A 上的 Redis 与 MySQL 是否在运行：在 A 执行 docker ps'
+    Warn '  2) A 的防火墙是否放行了本机（只放行某一台的话其它机器都连不上）'
+    Warn '     Windows 管理员: New-NetFirewallRule -DisplayName KB-Cluster-Allow-Tailnet -Direction Inbound -Protocol TCP -LocalPort 6379,3306 -RemoteAddress 100.64.0.0/10 -Action Allow'
     Warn '  3) 梯子 TUN/全局模式：给 Tailnet 加直连规则，Clash 示例 IP-CIDR,100.64.0.0/10,DIRECT'
     Warn '  4) 本机 Docker 不支持 host 网络时，只能靠第 2、3 条解决'
-    Fail '容器无法访问 Redis / Kafka / MySQL'
+    Fail '容器无法访问 Redis / MySQL'
 }
 
 # 4. 启动容器
@@ -481,14 +576,17 @@ $runArgs = @(
     '-e', "KB_DB_USER=$($map['KB_DB_USER'])",
     '-e', "KB_DB_PASSWORD=$dbPass",
     '-e', "KB_DB_NAME=$($map['KB_DB_NAME'])",
+    '-e', "KB_DIST_BACKEND=$backend",
     '-e', "KB_DIST_REDIS_URL=$($map['KB_DIST_REDIS_URL'])",
-    '-e', "KB_DIST_KAFKA_BROKERS=$($map['KB_DIST_KAFKA_BROKERS'])",
     '-e', "KB_DIST_TOPIC=$($map['KB_DIST_TOPIC'])",
     '-e', "KB_DIST_CONSUMER_GROUP=$($map['KB_DIST_CONSUMER_GROUP'])",
     '-e', "KB_DIST_NODE_NAME=$nodeName",
-    '-e', "KB_DIST_WORKERS=$workers",
-    $map['KB_IMAGE']
+    '-e', "KB_DIST_WORKERS=$workers"
 )
+if ($map.ContainsKey('KB_DIST_KAFKA_BROKERS') -and $map['KB_DIST_KAFKA_BROKERS']) {
+    $runArgs += @('-e', "KB_DIST_KAFKA_BROKERS=$($map['KB_DIST_KAFKA_BROKERS'])")
+}
+$runArgs += @($map['KB_IMAGE'])
 Info '启动 Worker 容器 ...'
 & docker @runArgs | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail '容器启动失败，请执行 docker logs kb-order-worker 查看原因' }
@@ -499,7 +597,7 @@ $running = (& docker inspect -f '{{.State.Running}}' $Container 2>$null | Out-St
 if ($running -ne 'true') {
     Warn '容器未能保持运行，最近日志：'
     & docker logs --tail 40 $Container 2>&1
-    Fail 'Worker 启动后退出。常见原因：A 的 MySQL 未放行、Redis/Kafka 不可达、口令错误。'
+    Fail 'Worker 启动后退出。常见原因：A 的 MySQL/Redis 未放行、口令错误。'
 }
 Info '容器运行中，最近日志：'
 & docker logs --tail 12 $Container 2>&1
@@ -549,7 +647,7 @@ def _advertise_ip():
 
 class SeedContext:
     def __init__(self, advertise, password, share_password, redis_url, kafka_brokers,
-                 mysql_host, allow_host):
+                 mysql_host, allow_host, backend="redis"):
         self.advertise = advertise
         self.password = password
         self.share_password = share_password
@@ -557,6 +655,7 @@ class SeedContext:
         self.kafka_brokers = kafka_brokers
         self.mysql_host = mysql_host
         self.allow_host = allow_host
+        self.backend = backend
 
     def config(self):
         return {
@@ -565,6 +664,7 @@ class SeedContext:
             "mysql_user": DB_USER,
             "mysql_db": "cs",
             "redis_url": self.redis_url,
+            "backend": self.backend,
             "kafka_brokers": self.kafka_brokers,
             "topic": "poc.orders",
             "consumer_group": "poc-order-workers",
@@ -577,11 +677,13 @@ class SeedContext:
                  f"KB_DB_PORT={cfg['mysql_port']}",
                  f"KB_DB_USER={cfg['mysql_user']}",
                  f"KB_DB_NAME={cfg['mysql_db']}",
+                 f"KB_DIST_BACKEND={cfg['backend']}",
                  f"KB_DIST_REDIS_URL={cfg['redis_url']}",
-                 f"KB_DIST_KAFKA_BROKERS={cfg['kafka_brokers']}",
                  f"KB_DIST_TOPIC={cfg['topic']}",
                  f"KB_DIST_CONSUMER_GROUP={cfg['consumer_group']}",
                  f"KB_IMAGE={cfg['image']}"]
+        if cfg["kafka_brokers"]:
+            lines.append(f"KB_DIST_KAFKA_BROKERS={cfg['kafka_brokers']}")
         if self.share_password:
             lines.append(f"KB_DB_PASSWORD={self.password}")
         return "\n".join(lines) + "\n"
@@ -694,10 +796,30 @@ def cmd_seed(args):
     _run(["docker", "save", IMAGE_NAME, "-o", str(IMAGE_TAR)])
     _log(f"镜像已导出：{IMAGE_TAR.name}（{IMAGE_TAR.stat().st_size / 1048576:.1f} MB）")
 
-    # 中间件可达性：B 的 Redis/Kafka 若没起或只给 A 开过防火墙，提前告警
-    for kind, host, port, ok, err in _probe_host(
-            _targets_from_env({"KB_DIST_REDIS_URL": args.redis_url,
-                               "KB_DIST_KAFKA_BROKERS": args.kafka_brokers})):
+    # 集群状态必须在常开的 A 上：B/C/D 只是临时算力
+    if args.redis_url:
+        redis_url = args.redis_url
+        _ensure_remote_redis(redis_url)
+    else:
+        _ensure_local_redis(advertise)
+        redis_url = f"redis://{advertise}:{REDIS_PORT}/0"
+        _log(f"集群状态与队列走 A 本机 Redis：{redis_url}")
+
+    backend = args.backend
+    kafka_brokers = ""
+    if backend == "kafka":
+        if not args.kafka_brokers:
+            raise RuntimeError("--backend kafka 需要同时提供 --kafka-brokers host:9092")
+        kafka_brokers = args.kafka_brokers
+        _log(f"队列后端：Kafka（{kafka_brokers}）")
+    else:
+        _log("队列后端：Redis Streams（与库存共用 A 的 Redis，无需 Kafka）")
+
+    # 可达性自检：先报出来，免得 B 加入时才发现连不上
+    probe_env = {"KB_DIST_REDIS_URL": redis_url,
+                 "KB_DIST_BACKEND": backend,
+                 "KB_DIST_KAFKA_BROKERS": kafka_brokers}
+    for kind, host, port, ok, err in _probe_host(_targets_from_env(probe_env)):
         _log(f"中间件 {kind:<6} {host}:{port} " +
              ("可达" if ok else f"不可达 — {err}"))
 
@@ -710,19 +832,22 @@ def cmd_seed(args):
 
     ctx = SeedContext(
         advertise=advertise, password=password, share_password=not args.no_share_password,
-        redis_url=args.redis_url, kafka_brokers=args.kafka_brokers,
-        mysql_host=mysql_host, allow_host=args.allow_host,
+        redis_url=redis_url, kafka_brokers=kafka_brokers,
+        mysql_host=mysql_host, allow_host=args.allow_host, backend=backend,
     )
 
     state["seed"] = advertise
     state["db_password"] = password
     state["allow_host"] = args.allow_host
+    state["redis_url"] = redis_url
+    state["backend"] = backend
     state["updated_at"] = int(time.time())
     _save_state(state)
 
     server = http.server.ThreadingHTTPServer(("0.0.0.0", SEED_PORT), _make_handler(ctx))
     base = f"http://{advertise}:{SEED_PORT}"
     print("", flush=True)
+    _log(f"集群状态：Redis {redis_url}（在 A 上，B 关机不影响）")
     _log(f"种子服务已启动：{base}（Ctrl+C 停止，已加入的节点不受影响）")
     print("\n========== 其他机器只需执行这一条命令 ==========", flush=True)
     print(f"Windows PowerShell（已带 --noproxy，挂梯子也能用）:\n"
@@ -785,8 +910,9 @@ def _targets_from_env(env):
             redis_url if "://" in redis_url else "redis://" + redis_url)
         if parsed.hostname:
             targets.append(("redis", parsed.hostname, parsed.port or 6379))
+    backend = str(env.get("KB_DIST_BACKEND") or "redis").strip().lower()
     kafka = str(env.get("KB_DIST_KAFKA_BROKERS") or "").split(",")[0].strip()
-    if kafka:
+    if backend == "kafka" and kafka:
         host, _, port = kafka.rpartition(":")
         targets.append(("kafka", host.strip("[]") or kafka, int(port or 9092)))
     db_host = str(env.get("KB_DB_HOST") or "").strip()
@@ -819,12 +945,12 @@ def _probe_host(targets, timeout=4):
 
 
 def _print_net_fixes():
-    _log("  1) 中间件是否在运行：Redis 6379 / Kafka 9092 所在机器执行 docker ps")
-    _log("  2) 那台机器的防火墙是否放行了本机（只放行 A 的话，其它机器都连不上）：")
+    _log("  1) A 上的 Redis 与 MySQL 是否在运行：在 A 执行 docker ps")
+    _log("  2) A 的防火墙是否放行了本机（只放行某一台的话，其它机器都连不上）：")
     _log("     Windows 管理员: New-NetFirewallRule -DisplayName KB-Cluster-Allow-Tailnet "
-         "-Direction Inbound -Protocol TCP -LocalPort 6379,9092,3306 "
+         "-Direction Inbound -Protocol TCP -LocalPort 6379,3306 "
          "-RemoteAddress 100.64.0.0/10 -Action Allow")
-    _log("     Linux: sudo ufw allow from 100.64.0.0/10 to any port 6379,9092 proto tcp")
+    _log("     Linux: sudo ufw allow from 100.64.0.0/10 to any port 6379 proto tcp")
     _log("  3) 梯子 TUN/全局模式：给 Tailnet 加直连规则，Clash 示例 "
          "IP-CIDR,100.64.0.0/10,DIRECT（IPv6: fd7a:115c:a1e0::/48）")
     _log("  4) 本机 Docker 不支持 host 网络时，只能靠第 2、3 条解决")
@@ -839,7 +965,9 @@ def cmd_join(args):
     for k in ("KB_IMAGE", "KB_DB_HOST", "KB_DIST_REDIS_URL"):
         if k not in env:
             raise RuntimeError(f"/env 返回异常，缺少 {k}")
-    _log(f"集群参数：MySQL={env['KB_DB_HOST']} Redis={env['KB_DIST_REDIS_URL']}")
+    backend = env.get("KB_DIST_BACKEND") or "redis"
+    _log(f"集群参数：MySQL={env['KB_DB_HOST']} Redis={env['KB_DIST_REDIS_URL']} "
+         f"队列={backend}")
 
     r = _run(["docker", "image", "inspect", env["KB_IMAGE"]], check=False, capture=True)
     if r.returncode != 0:
@@ -862,7 +990,7 @@ def cmd_join(args):
     targets = _targets_from_env(env)
     netmode = args.net or "auto"
     if netmode == "auto":
-        _log("自检：容器能否访问 Redis / Kafka / MySQL ...")
+        _log("自检：容器能否访问 Redis / MySQL ...")
         ok, out = _probe_network(env["KB_IMAGE"], targets, "bridge")
         for line in out.splitlines():
             _log(line)
@@ -880,7 +1008,7 @@ def cmd_join(args):
             else:
                 _log("容器在 bridge 与 host 两种网络下都连不上集群，逐项检查：")
                 _print_net_fixes()
-                raise RuntimeError("容器无法访问 Redis / Kafka / MySQL")
+                raise RuntimeError("容器无法访问 Redis / MySQL")
     else:
         _log(f"按指定网络模式启动：{netmode}")
 
@@ -891,13 +1019,15 @@ def cmd_join(args):
         "-e", f"KB_DB_USER={env.get('KB_DB_USER', DB_USER)}",
         "-e", f"KB_DB_PASSWORD={password}",
         "-e", f"KB_DB_NAME={env.get('KB_DB_NAME', 'cs')}",
+        "-e", f"KB_DIST_BACKEND={backend}",
         "-e", f"KB_DIST_REDIS_URL={env['KB_DIST_REDIS_URL']}",
-        "-e", f"KB_DIST_KAFKA_BROKERS={env.get('KB_DIST_KAFKA_BROKERS', '')}",
         "-e", f"KB_DIST_TOPIC={env.get('KB_DIST_TOPIC', 'poc.orders')}",
         "-e", f"KB_DIST_CONSUMER_GROUP={env.get('KB_DIST_CONSUMER_GROUP', 'poc-order-workers')}",
         "-e", f"KB_DIST_NODE_NAME={args.name}",
         "-e", f"KB_DIST_WORKERS={args.workers}",
     ]
+    if env.get("KB_DIST_KAFKA_BROKERS"):
+        run_env += ["-e", f"KB_DIST_KAFKA_BROKERS={env['KB_DIST_KAFKA_BROKERS']}"]
     _run(["docker", "run", "-d", "--name", CONTAINER, "--restart", "unless-stopped",
           "--network", netmode, *run_env, env["KB_IMAGE"]])
     _log(f"节点 {args.name} 的 Worker 已启动（{args.workers} 进程）")
@@ -1014,6 +1144,36 @@ def cmd_status(args):
         _log(f"{name:<12} {str(info.get('workers', '-')):<8} {info.get('ip', '-'):<16} {stamp}")
 
 
+def cmd_middleware(args):
+    """查看/启动 A 上的 Redis —— 集群全部共享状态都在这里。"""
+    advertise = args.advertise or _advertise_ip()
+    _ensure_local_redis(advertise)
+    _log(f"Redis 地址：redis://{advertise}:{REDIS_PORT}/0")
+    _log(f"容器：{REDIS_CONTAINER}（数据卷 {REDIS_VOLUME}，AOF 已开启）")
+    try:
+        import redis as _redis
+        r = _redis.Redis(host="127.0.0.1", port=REDIS_PORT, decode_responses=True)
+        used = (r.info("memory") or {}).get("used_memory_human", "?")
+        _log(f"内存占用 {used}，键总数 {r.dbsize()}")
+        try:
+            from 分布式.配置 import settings as _dist_settings
+            topic = _dist_settings()["topic"]
+        except Exception:
+            topic = "poc.orders"
+        try:
+            _log(f"订单队列 {topic} 待处理 {r.xlen(topic)} 条（长度含已处理，正常）")
+        except Exception:
+            pass
+        nodes = set()
+        for key in r.scan_iter("poc:node:*", count=200):
+            parts = key.split(":")
+            if len(parts) >= 3:
+                nodes.add(parts[2])
+        _log("在线计算节点：" + ("、".join(sorted(nodes)) if nodes else "暂无"))
+    except Exception as exc:
+        _log(f"（详细状态读取失败：{exc}）")
+
+
 def cmd_stop(args):
     if not _docker_ok():
         raise RuntimeError("未找到 docker")
@@ -1031,8 +1191,12 @@ def main():
     sp.add_argument("--mysql-host", default="", help="MySQL 对外地址，默认同 --advertise")
     sp.add_argument("--allow-host", default=DEFAULT_ALLOW_HOST,
                     help="MySQL 账号允许的来源网段，默认覆盖整个 Tailnet（100 网段）")
-    sp.add_argument("--redis-url", default="redis://100.101.145.17:6379/0", help="Redis 地址")
-    sp.add_argument("--kafka-brokers", default="100.101.145.17:9092", help="Kafka 地址")
+    sp.add_argument("--redis-url", default="",
+                    help="外部 Redis 地址；不填则在 A 本机启动/复用 Redis（推荐）")
+    sp.add_argument("--backend", choices=("redis", "kafka"), default="redis",
+                    help="队列后端：redis（默认，无需 Kafka）或 kafka")
+    sp.add_argument("--kafka-brokers", default="",
+                    help="仅 --backend kafka 时需要，如 100.101.145.17:9092")
     sp.add_argument("--no-share-password", action="store_true",
                     help="不通过 /env 下发口令（节点需自行设置 KB_DB_PASSWORD）")
     sp.set_defaults(func=cmd_seed)
@@ -1046,13 +1210,17 @@ def main():
                     help="容器网络模式；auto 表示自检失败时自动切 host（绕过梯子劫持）")
     sp.set_defaults(func=cmd_join)
 
-    sp = sub.add_parser("doctor", help="诊断本机到 Redis/Kafka/MySQL 的连通性")
+    sp = sub.add_parser("doctor", help="诊断本机到 Redis/MySQL 的连通性")
     sp.add_argument("--seed", required=True, help="种子节点 IP")
     sp.set_defaults(func=cmd_doctor)
 
     sp = sub.add_parser("status", help="查看集群节点")
     sp.add_argument("--seed", required=True, help="种子节点 IP")
     sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("middleware", help="查看/启动 A 上的 Redis（集群状态存储）")
+    sp.add_argument("--advertise", default="", help="对外公布的地址（默认自动取 Tailscale 地址）")
+    sp.set_defaults(func=cmd_middleware)
 
     sp = sub.add_parser("stop", help="停止本机 Worker")
     sp.set_defaults(func=cmd_stop)

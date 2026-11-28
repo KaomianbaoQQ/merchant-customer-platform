@@ -1,7 +1,9 @@
 """分布式订单 POC 配置。
 
 读取 config.json 的 distributed 段，并允许用环境变量覆盖。环境变量名统一为
-KB_DIST_<字段名大写>，例如 KB_DIST_KAFKA_BROKERS、KB_DIST_STATUS_TTL。
+KB_DIST_<字段名大写>，例如 KB_DIST_BACKEND、KB_DIST_STATUS_TTL。
+
+backend 决定队列实现：redis（默认，复用库存所在的 Redis）或 kafka（可选）。
 """
 import json
 import os
@@ -11,6 +13,7 @@ CONFIG_FILE = os.path.join(ROOT_DIR, "config.json")
 
 DEFAULTS = {
     "enabled": True,
+    "backend": "redis",
     "redis_url": "redis://127.0.0.1:6379/0",
     "kafka_brokers": ["127.0.0.1:9092"],
     "topic": "poc.orders",

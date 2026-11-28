@@ -481,25 +481,32 @@ Dify 知识库里的文档不在清理范围内，需要时在 Dify 里手动删
 
 ### 分布式订单 POC（`分布式/`）
 
-目标：把下单从「同步写库」改成「Redis 原子预占 + Kafka 削峰 + 多 Worker 异步落库」，验证秒级 1000–10000 单峰值。原有 `/api/orders` 同步链路保持不变。
+目标：把下单从「同步写库」改成「Redis 原子预占 + 队列削峰 + 多 Worker 异步落库」，验证秒级 1000–10000 单峰值。原有 `/api/orders` 同步链路保持不变。
+
+队列默认是 **Redis Streams**，与库存、抢占锁、订单状态共用同一个 Redis——不需要 Kafka，少一个端口和一套中间件。仍可通过 `KB_DIST_BACKEND=kafka` 切回 Kafka。
 
 ```bash
-# 1. 启动 Redis + Kafka 3.9 KRaft 单节点（无需 Zookeeper）
-docker compose up -d
+# 1. 启动 Redis（库存、抢占锁、订单状态、队列全在这里；A 上跑 集群.py seed 会自动拉起）
+docker run -d --name kb-redis --restart unless-stopped -p 6379:6379 \
+  -v kb-redis-data:/data redis:6-alpine \
+  redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
 
-# 2. 创建 16 分区主题（Kafka 自动建的主题只有 1 个分区，会让 8 个 Worker 里只有 1 个干活）
-docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-  --create --if-not-exists --topic poc.orders --partitions 16 --replication-factor 1
-
-# 3. 安装依赖（注意 venv 的 pip 软链可能指向旧路径，推荐用 python -m pip）
+# 2. 安装依赖（注意 venv 的 pip 软链可能指向旧路径，推荐用 python -m pip）
 .venv/bin/python -m pip install -r requirements.txt
 
-# 4. 启动后端：必须用 Gunicorn 多进程，Flask 开发服务器在 100 并发下只有 ~19 单/秒
+# 3. 启动后端：必须用 Gunicorn 多进程，Flask 开发服务器在 100 并发下只有 ~19 单/秒
 .venv/bin/gunicorn --workers 8 --threads 4 --worker-class gthread \
   --bind 127.0.0.1:8000 --timeout 120 --graceful-timeout 30 '后端.app:create_app()'
 
-# 5. 启动 8 个 Worker（另一个终端）；调试时可设 latest 避免重放历史消息
-KB_DIST_AUTO_OFFSET_RESET=latest .venv/bin/python -m 分布式.Worker --workers 8
+# 4. 启动 8 个 Worker（另一个终端）
+.venv/bin/python -m 分布式.Worker --workers 8
+```
+
+需要 Kafka 时：`docker compose up -d`（Redis + Kafka 3.9 KRaft），建 16 分区主题后设 `KB_DIST_BACKEND=kafka`。Kafka 自动建的主题只有 1 个分区，会让 8 个 Worker 里只有 1 个干活：
+
+```bash
+docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+  --create --if-not-exists --topic poc.orders --partitions 16 --replication-factor 1
 ```
 
 压测脚本、资源监控脚本与压测报告只保留在本地，不纳入仓库；需要复测时请向项目维护者索取。
@@ -518,9 +525,10 @@ GET  /api/v2/orders/async/{id} # 查询 queued / processing / done / failed
 | 字段 | 含义 |
 | ---- | ---- |
 | `enabled` | 总开关 |
+| `backend` | 队列实现：`redis`（默认，Redis Streams）或 `kafka` |
 | `redis_url` / `kafka_brokers` | 中间件地址，可用 `KB_DIST_REDIS_URL` / `KB_DIST_KAFKA_BROKERS` 覆盖 |
-| `topic` / `consumer_group` | Kafka 主题与消费组 |
-| `auto_offset_reset` | 新消费组的起始位点；压测时可设 `latest` 避免重放历史消息 |
+| `topic` / `consumer_group` | 队列名与消费组（两种后端共用字段名） |
+| `auto_offset_reset` | 仅 Kafka：新消费组的起始位点，压测时可设 `latest` 避免重放历史消息 |
 | `status_ttl` / `reservation_ttl` | 状态与预占过期时间（秒） |
 | `catalog_ttl` | 商品目录缓存时间（秒），避免每单抢 `fcntl` 文件锁 |
 | `batch_size` / `poll_timeout_ms` | Worker 批量消费参数 |
@@ -539,9 +547,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "curl.exe --noproxy * -fs
 curl --noproxy '*' -fsSL http://<A的IP>:8899/join.sh | sh
 ```
 
-引导脚本自动完成：识别容器运行时（docker/podman/nerdctl）→ 拉取集群参数 → 下载并加载镜像 → **容器出网自检** → 启动 Worker 容器 → 注册节点 → 打印日志。命令带 `--noproxy`，挂梯子也能用；若梯子 TUN 吞掉容器流量，自检会在启动前发现并自动切换 `--network host`（也可用 `--net host|bridge` 手动指定），两种网络都不通时才报错并打印该改的防火墙/规则。`python 集群.py doctor --seed <A的IP>` 可分层诊断宿主机与容器到 Redis/Kafka/MySQL 的连通性。需要容器运行时是硬条件——鸿蒙/iOS/Android 手机平板跑不了容器，不能当计算节点。`python 集群.py status --seed <A的IP>` 查看已注册节点。完整说明见 `集群使用说明.md`。
+引导脚本自动完成：识别容器运行时（docker/podman/nerdctl）→ 拉取集群参数 → 下载并加载镜像 → **容器出网自检** → 启动 Worker 容器 → 注册节点 → 打印日志。命令带 `--noproxy`，挂梯子也能用；若梯子 TUN 吞掉容器流量，自检会在启动前发现并自动切换 `--network host`（也可用 `--net host|bridge` 手动指定），两种网络都不通时才报错并打印该改的防火墙/规则。`python 集群.py doctor --seed <A的IP>` 可分层诊断宿主机与容器到 Redis/MySQL 的连通性。需要容器运行时是硬条件——鸿蒙/iOS/Android 手机平板跑不了容器，不能当计算节点。`python 集群.py status --seed <A的IP>` 查看已注册节点。完整说明见 `集群使用说明.md`。
 
-底层机制：各节点 Worker 加入同一 Kafka 消费组按分区分摊订单；订单统一落库到 A 的 MySQL；Worker 用 Redis `SET NX` 抢占锁（`poc:claim:<request_id>`，TTL 300 秒）防止 rebalance 时重复落库；每 30 秒上报心跳供 status 查询。手工部署原理见 `分布式/双节点计算部署说明.md`，镜像构建脚本为 `分布式/构建Worker镜像.sh`。注意这只提升计算并发度，MySQL 单点写入仍是吞吐上限。
+底层机制：各节点 Worker 加入同一消费组分摊订单；订单统一落库到 A 的 MySQL；Worker 用 Redis `SET NX` 抢占锁（`poc:claim:<request_id>`，TTL 300 秒）防止重平衡时重复落库；每 30 秒上报心跳供 status 查询。节点崩溃后未确认的消息 60 秒后由其他节点 `XAUTOCLAIM` 接管。手工部署原理见 `分布式/双节点计算部署说明.md`，镜像构建脚本为 `分布式/构建Worker镜像.sh`。注意这只提升计算并发度，MySQL 单点写入仍是吞吐上限。
 
 ### 数据库分布：读写分离 + 分表
 
@@ -554,58 +562,29 @@ curl --noproxy '*' -fsSL http://<A的IP>:8899/join.sh | sh
 
 重要实测：当前压测订单的 `user_id` 全是 `"2"`，分区后全落一片，因此已回滚到未分区状态。分区需真实多用户场景才有意义。真正制约吞吐的是下单链路串行写入，不是存储容量。
 
-### 第二台机器只跑标准中间件（不提供项目代码）
+### 其他机器只是算力，状态全在 A
 
-B 机器只安装 Docker，运行 Kafka 与 Redis 的官方镜像；没有项目代码、`config.json`、密钥或任何业务数据。A 机器保留全部项目代码、API、Worker 和 MySQL。
+B/C/D 是随时可能关机的临时机器，因此**不能持有任何集群状态**：
 
-这种模式下 B 分担的是**消息代理与缓存层的 CPU / 内存**（此前压测中 Kafka 峰值约 148% CPU、1.44 GB 内存）。订单计算与落库仍在 A；若要分担这部分，B 必须运行我们提供的程序，与“零项目代码”冲突。
+- Redis（库存预占、抢占锁、订单状态、心跳、消息队列）全部跑在 **A** 上；
+- 其他机器只跑 Worker 容器，连 A 的 `6379` 与 `3306`；
+- B 关机不影响集群：未处理消息留在 A，60 秒后由其他节点接管，抢占锁与状态判重保证不会重复落库。
 
-**B 机器**（假设 B 的 IP 为 `192.168.1.11`，A 为 `192.168.1.10`）：
+这也是把 Kafka 从拓扑里去掉的原因——它原本跑在 B 上，B 一关整个集群（包括 A 的 Worker）就停摆。
 
-```bash
-# Redis：防火墙只放行 A 的 6379；无密码，切勿暴露公网
-docker run -d --name poc-redis -p 6379:6379 \
-  redis:6-alpine redis-server --appendonly no \
-  --maxmemory 512mb --maxmemory-policy allkeys-lru
-
-# Kafka：KRaft 单节点；广播地址必须是 B 的 IP，否则 A 会连到自己的 localhost
-docker run -d --name poc-kafka --hostname kafka -p 9092:9092 \
-  -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-  -e KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093 \
-  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://192.168.1.11:9092 \
-  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
-  -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
-  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
-  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
-  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
-  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
-  -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
-  -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk \
-  apache/kafka:3.9.1
-
-# 建立 16 分区主题（默认自动建的主题只有 1 个分区）
-docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh \
-  --bootstrap-server localhost:9092 --create --if-not-exists \
-  --topic poc.orders --partitions 16 --replication-factor 1
-```
-
-B 上 `6379` 与 `9092` 的防火墙规则只放行 A 的 IP；Redis 当前无密码，不要暴露到公网。
-
-**A 机器**：启动业务进程时把中间件地址指向 B。环境变量优先于 `config.json`，无需修改配置文件。
+迁移旧拓扑（Redis/Kafka 在 B 上）：
 
 ```bash
-export KB_DIST_REDIS_URL='redis://192.168.1.11:6379/0'
-export KB_DIST_KAFKA_BROKERS='192.168.1.11:9092'
-
-# 终端 1：API
-.venv/bin/gunicorn --workers 8 --threads 4 --worker-class gthread \
-  --bind 127.0.0.1:8000 --timeout 120 --graceful-timeout 30 '后端.app:create_app()'
-
-# 终端 2：Worker
-.venv/bin/python -m 分布式.Worker --workers 8
+# 1. 停掉所有 Worker，让队列跑空
+docker rm -f kb-order-worker
+# 2. A 上重建状态存储（会起 kb-redis，开启 AOF）
+python 集群.py seed
+# 3. 重新加入节点，Worker 首次启动会从 MySQL 同步库存种子
+# 4. B 上的旧中间件可以删掉
+docker rm -f poc-redis poc-kafka
 ```
 
-`docker-compose.yml` 只用于 A 的单机模式；双机模式按上面的 `docker run` 命令在 B 上启动中间件。验证方式：在 A 上提交一单并查询状态，同时在 B 上查看 `docker logs poc-kafka` 无异常。
+Redis 用 `noeviction` 而不是 `allkeys-lru`：库存键绝不能被内存策略淘汰。
 
 ## 四、智能分析（用户画像 / 商品购买可能性）
 
