@@ -32,6 +32,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_FILE = os.path.join(ROOT, "公网状态.json")
 LOG_FILE = os.path.join(ROOT, "公网日志.txt")
+URL_FILE = os.path.join(ROOT, "公网地址.txt")
 PID_FILE = os.path.join(ROOT, "公网服务.pid")
 
 DEFAULT_PORT = 8000
@@ -75,6 +76,16 @@ def write_state(**kw):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, STATE_FILE)
+    # 顺手写一份纯文本，方便不看日志的人直接复制地址
+    url = str(data.get("url") or "").strip()
+    if url:
+        try:
+            with open(URL_FILE, "w", encoding="utf-8") as f:
+                f.write("顾客商城公网地址：%s\n" % url)
+                f.write("更新时间：%s\n" % data["updated_at"])
+                f.write("（重启隧道后地址会变，以这里或平台后台「公网访问」为准）\n")
+        except OSError:
+            pass
     return data
 
 
