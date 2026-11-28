@@ -14,6 +14,14 @@ CLAIM_PREFIX = "poc:claim"
 NODE_PREFIX = "poc:node"
 
 
+class RedisUnavailable(RuntimeError):
+    """Redis 不可达（网络中断、容器出网被劫持、Redis 未启动）。
+
+    必须与「锁已被别人持有」区分：前者若当作 False 返回，Worker 会跳过这条消息
+    并提交位点，订单就静默丢了。调用方应当重试（或退出进程让容器重启、消息重投）。
+    """
+
+
 def key(request_id):
     return f"{PREFIX}:{str(request_id or '').strip()}"
 
@@ -23,6 +31,7 @@ def claim(request_id, owner, ttl=300):
 
     返回 True 表示抢到；False 表示已被其它节点/进程处理中。
     锁带 TTL，Worker 崩溃后可由其他节点重新接管（at-least-once）。
+    Redis 不可达时抛 RedisUnavailable，绝不返回 False（否则等于丢单）。
     """
     request_id = str(request_id or "").strip()
     if not request_id:
@@ -30,8 +39,8 @@ def claim(request_id, owner, ttl=300):
     k = f"{CLAIM_PREFIX}:{request_id}"
     try:
         return bool(get_redis().set(k, str(owner), nx=True, ex=max(30, int(ttl))))
-    except Exception:
-        return False
+    except Exception as exc:
+        raise RedisUnavailable(f"抢占锁失败，Redis 不可达：{exc}") from exc
 
 
 def release_claim(request_id, owner):

@@ -539,7 +539,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "curl.exe --noproxy * -fs
 curl --noproxy '*' -fsSL http://<A的IP>:8899/join.sh | sh
 ```
 
-引导脚本自动完成：识别容器运行时（docker/podman/nerdctl）→ 拉取集群参数 → 下载并加载镜像 → 启动 Worker 容器 → 注册节点 → 打印日志。命令带 `--noproxy`，挂梯子也能用；若梯子开了 TUN 全局模式，需给 `100.64.0.0/10` 加直连规则。需要容器运行时是硬条件——鸿蒙/iOS/Android 手机平板跑不了容器，不能当计算节点。`python 集群.py status --seed <A的IP>` 查看已注册节点。完整说明见 `集群使用说明.md`。
+引导脚本自动完成：识别容器运行时（docker/podman/nerdctl）→ 拉取集群参数 → 下载并加载镜像 → **容器出网自检** → 启动 Worker 容器 → 注册节点 → 打印日志。命令带 `--noproxy`，挂梯子也能用；若梯子 TUN 吞掉容器流量，自检会在启动前发现并自动切换 `--network host`（也可用 `--net host|bridge` 手动指定），两种网络都不通时才报错并打印该改的防火墙/规则。`python 集群.py doctor --seed <A的IP>` 可分层诊断宿主机与容器到 Redis/Kafka/MySQL 的连通性。需要容器运行时是硬条件——鸿蒙/iOS/Android 手机平板跑不了容器，不能当计算节点。`python 集群.py status --seed <A的IP>` 查看已注册节点。完整说明见 `集群使用说明.md`。
 
 底层机制：各节点 Worker 加入同一 Kafka 消费组按分区分摊订单；订单统一落库到 A 的 MySQL；Worker 用 Redis `SET NX` 抢占锁（`poc:claim:<request_id>`，TTL 300 秒）防止 rebalance 时重复落库；每 30 秒上报心跳供 status 查询。手工部署原理见 `分布式/双节点计算部署说明.md`，镜像构建脚本为 `分布式/构建Worker镜像.sh`。注意这只提升计算并发度，MySQL 单点写入仍是吞吐上限。
 

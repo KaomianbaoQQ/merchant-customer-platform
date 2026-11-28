@@ -17,6 +17,7 @@ A（种子节点，只需跑一次）:
 
 运维:
     python 集群.py status --seed 100.120.133.27   # 查看在线计算节点
+    python 集群.py doctor --seed 100.120.133.27   # 诊断到 Redis/Kafka/MySQL 的连通性
     python 集群.py stop                            # 停止本机 Worker
 
 原理:
@@ -32,6 +33,7 @@ A（种子节点，只需跑一次）:
     - seed 服务仅供 Tailnet 内部使用，不要暴露到公网。
 """
 import argparse
+import base64
 import http.server
 import json
 import os
@@ -42,6 +44,7 @@ import string
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -57,6 +60,67 @@ DEFAULT_ALLOW_HOST = os.environ.get("KB_ALLOW_HOST", "100.%")
 GRANT_TABLES = ("order", "operate_log", "sku_stock", "stock_reservation",
                 "stock_reservation_item", "logistics")
 GRANT_PRIVS = "SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX"
+
+# 容器出网自检脚本：在 Worker 镜像里跑，验证「容器」能否真的连上中间件。
+# 梯子的 TUN / 全局模式经常只放行宿主机进程，容器经 Docker NAT 出去会被吞掉；
+# 这种情况下宿主机 curl 通、容器里却不通，必须在启动前发现并切换网络模式。
+PROBE_SCRIPT = r'''
+import os, socket, sys
+
+
+def _conn(host, port, timeout=5):
+    return socket.create_connection((host, port), timeout)
+
+
+def check_redis(host, port):
+    s = _conn(host, port)
+    s.settimeout(5)
+    try:
+        s.sendall(b"*1\r\n$4\r\nPING\r\n")
+        data = s.recv(128)
+    finally:
+        s.close()
+    if not any(x in data for x in (b"PONG", b"NOAUTH", b"LOADING")):
+        raise OSError("不是 Redis 应答: %r" % data[:60])
+
+
+def check_mysql(host, port):
+    s = _conn(host, port)
+    s.settimeout(5)
+    try:
+        data = s.recv(64)
+    finally:
+        s.close()
+    if len(data) < 5:
+        raise OSError("MySQL 无握手包: %r" % data[:20])
+
+
+def check_tcp(host, port):
+    _conn(host, port).close()
+
+
+CHECK = {"redis": check_redis, "mysql": check_mysql, "kafka": check_tcp, "tcp": check_tcp}
+
+ok = True
+for item in os.environ.get("KB_PROBE_TARGETS", "").split(","):
+    item = item.strip()
+    if not item:
+        continue
+    kind, _, addr = item.partition("=")
+    host, _, port = addr.rpartition(":")
+    host = host.strip("[]")
+    try:
+        CHECK.get(kind.strip(), check_tcp)(host, int(port))
+        print("  OK   %-6s %s:%s" % (kind.strip(), host, port))
+    except Exception as exc:
+        ok = False
+        print("  FAIL %-6s %s:%s  %s: %s" % (kind.strip(), host, port,
+                                             type(exc).__name__, exc))
+sys.exit(0 if ok else 1)
+'''
+PROBE_B64 = base64.b64encode(PROBE_SCRIPT.encode("utf-8")).decode("ascii")
+PROBE_CODE = ('import base64,os;'
+              'exec(base64.b64decode(os.environ["KB_PROBE_B64"]).decode())')
 
 
 def _log(msg):
@@ -82,12 +146,16 @@ def _mask(cmd):
         if s.startswith("KB_DB_PASSWORD=") or s.startswith("--password="):
             out.append(s.split("=", 1)[0] + "=***")
             continue
+        if s.startswith("KB_PROBE_B64="):
+            out.append("KB_PROBE_B64=***")
+            continue
         out.append(s)
     return " ".join(out)
 
 
-def _run(cmd, check=True, capture=False, env=None):
-    _log("$ " + _mask(cmd))
+def _run(cmd, check=True, capture=False, env=None, quiet=False):
+    if not quiet:
+        _log("$ " + _mask(cmd))
     r = subprocess.run([str(x) for x in cmd], check=False,
                        capture_output=capture, text=True, env=env)
     if check and r.returncode != 0:
@@ -241,9 +309,39 @@ else
   say "本地已有 Worker 镜像，跳过下载"
 fi
 
+# 容器出网自检：梯子的 TUN / 全局模式常只放行宿主机进程，
+# 容器经 Docker NAT 出去会被吞掉（宿主机 curl 通、容器里不通）。
+REDIS_HP=$(printf '%s' "$REDIS_URL" | sed -e 's#^[A-Za-z0-9+.-]*://##' -e 's#/.*##' -e 's#.*@##')
+KAFKA_HP=$(printf '%s' "$KAFKA" | sed -e 's/,.*//' -e 's#.*@##')
+TARGETS="redis=$REDIS_HP,mysql=$DB_HOST:$DB_PORT,kafka=$KAFKA_HP"
+PROBE_B64='__PROBE_B64__'
+PROBE_CODE='import base64,os;exec(base64.b64decode(os.environ["KB_PROBE_B64"]).decode())'
+probe() {
+  $RT run --rm --network "$1" --entrypoint python \
+    -e "KB_PROBE_TARGETS=$TARGETS" -e "KB_PROBE_B64=$PROBE_B64" \
+    "$IMAGE" -c "$PROBE_CODE" 2>&1
+}
+NETMODE=bridge
+say "自检：容器能否访问 Redis / Kafka / MySQL ..."
+if probe bridge; then
+  say "自检通过（bridge 网络）"
+elif probe host; then
+  NETMODE=host
+  say "bridge 不通但 host 通：已自动切换 host 网络（绕过梯子对容器流量的劫持）"
+else
+  say "容器在 bridge 与 host 两种网络下都连不上集群，逐项检查："
+  say "  1) 中间件是否在运行：Redis 6379 / Kafka 9092 所在机器执行 docker ps"
+  say "  2) 那台机器的防火墙是否放行了本机。只放行 A 的话，其它机器都连不上："
+  say "     Windows（管理员）: New-NetFirewallRule -DisplayName KB-Cluster-Allow-Tailnet -Direction Inbound -Protocol TCP -LocalPort 6379,9092,3306 -RemoteAddress 100.64.0.0/10 -Action Allow"
+  say "     Linux: sudo ufw allow from 100.64.0.0/10 to any port 6379,9092 proto tcp"
+  say "  3) 梯子 TUN/全局模式：给 Tailnet 加直连规则，Clash 示例 IP-CIDR,100.64.0.0/10,DIRECT"
+  say "  4) 本机 Docker 不支持 host 网络时，只能靠第 2、3 条解决"
+  die "容器无法访问 Redis / Kafka / MySQL"
+fi
+
 $RT rm -f "$CONTAINER" >/dev/null 2>&1 || true
 say "启动 Worker 容器 ..."
-$RT run -d --name "$CONTAINER" --restart unless-stopped \
+$RT run -d --name "$CONTAINER" --restart unless-stopped --network "$NETMODE" \
   -e "KB_DB_HOST=$DB_HOST" -e "KB_DB_PORT=$DB_PORT" \
   -e "KB_DB_USER=$DB_USER" -e "KB_DB_PASSWORD=$DB_PASS" -e "KB_DB_NAME=$DB_NAME" \
   -e "KB_DIST_REDIS_URL=$REDIS_URL" -e "KB_DIST_KAFKA_BROKERS=$KAFKA" \
@@ -343,10 +441,41 @@ if ($LASTEXITCODE -ne 0) {
     Info '本地已有 Worker 镜像，跳过下载'
 }
 
+# 3.5 容器出网自检（梯子的 TUN / 全局模式常吞掉容器流量）
+$redisHp = ($map['KB_DIST_REDIS_URL'] -replace '^[A-Za-z0-9+.-]*://', '' -replace '/.*$', '' -replace '^.*@', '')
+$kafkaHp = (($map['KB_DIST_KAFKA_BROKERS'] -split ',')[0] -replace '^.*@', '')
+$targets = "redis=$redisHp,mysql=$($map['KB_DB_HOST']):$($map['KB_DB_PORT']),kafka=$kafkaHp"
+$probeB64 = '__PROBE_B64__'
+$probeCode = 'import base64,os;exec(base64.b64decode(os.environ["KB_PROBE_B64"]).decode())'
+function Test-ContainerNet([string]$mode) {
+    $out = & docker run --rm --network $mode --entrypoint python `
+        -e "KB_PROBE_TARGETS=$targets" -e "KB_PROBE_B64=$probeB64" `
+        $map['KB_IMAGE'] -c $probeCode 2>&1
+    $code = $LASTEXITCODE
+    $out | ForEach-Object { Write-Host "    $_" }
+    return ($code -eq 0)
+}
+$netMode = 'bridge'
+Info '自检：容器能否访问 Redis / Kafka / MySQL ...'
+if (Test-ContainerNet 'bridge') {
+    Info '自检通过（bridge 网络）'
+} elseif (Test-ContainerNet 'host') {
+    $netMode = 'host'
+    Info 'bridge 不通但 host 通：已自动切换 host 网络（绕过梯子对容器流量的劫持）'
+} else {
+    Warn '容器在两种网络下都连不上集群，逐项检查：'
+    Warn '  1) 中间件是否在运行：Redis 6379 / Kafka 9092 所在机器执行 docker ps'
+    Warn '  2) 那台机器的防火墙是否放行了本机（只放行 A 的话其它机器都连不上）'
+    Warn '     Windows 管理员: New-NetFirewallRule -DisplayName KB-Cluster-Allow-Tailnet -Direction Inbound -Protocol TCP -LocalPort 6379,9092,3306 -RemoteAddress 100.64.0.0/10 -Action Allow'
+    Warn '  3) 梯子 TUN/全局模式：给 Tailnet 加直连规则，Clash 示例 IP-CIDR,100.64.0.0/10,DIRECT'
+    Warn '  4) 本机 Docker 不支持 host 网络时，只能靠第 2、3 条解决'
+    Fail '容器无法访问 Redis / Kafka / MySQL'
+}
+
 # 4. 启动容器
 & docker rm -f $Container 2>$null | Out-Null
 $runArgs = @(
-    'run', '-d', '--name', $Container, '--restart', 'unless-stopped',
+    'run', '-d', '--name', $Container, '--restart', 'unless-stopped', '--network', $netMode,
     '-e', "KB_DB_HOST=$($map['KB_DB_HOST'])",
     '-e', "KB_DB_PORT=$($map['KB_DB_PORT'])",
     '-e', "KB_DB_USER=$($map['KB_DB_USER'])",
@@ -492,9 +621,11 @@ def _make_handler(ctx):
             elif path == "/env":
                 self._send(200, ctx.env_text(), ctype="text/plain; charset=utf-8")
             elif path == "/join.sh":
-                self._script(JOIN_SH.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}"))
+                self._script(JOIN_SH.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}")
+                             .replace("__PROBE_B64__", PROBE_B64))
             elif path == "/join.ps1":
-                self._script(JOIN_PS1.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}"), bom=True)
+                self._script(JOIN_PS1.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}")
+                             .replace("__PROBE_B64__", PROBE_B64), bom=True)
             elif path == "/image":
                 if not IMAGE_TAR.exists():
                     self._send(404, {"error": "镜像文件不存在，请先在 A 执行 seed 导出"})
@@ -562,6 +693,13 @@ def cmd_seed(args):
     _log("导出 Worker 镜像供其他机器下载 ...")
     _run(["docker", "save", IMAGE_NAME, "-o", str(IMAGE_TAR)])
     _log(f"镜像已导出：{IMAGE_TAR.name}（{IMAGE_TAR.stat().st_size / 1048576:.1f} MB）")
+
+    # 中间件可达性：B 的 Redis/Kafka 若没起或只给 A 开过防火墙，提前告警
+    for kind, host, port, ok, err in _probe_host(
+            _targets_from_env({"KB_DIST_REDIS_URL": args.redis_url,
+                               "KB_DIST_KAFKA_BROKERS": args.kafka_brokers})):
+        _log(f"中间件 {kind:<6} {host}:{port} " +
+             ("可达" if ok else f"不可达 — {err}"))
 
     _ensure_mysql_account(password, args.allow_host)
     ok, err = _verify_mysql_account(password, mysql_host)
@@ -638,6 +776,60 @@ def _env_from_seed(base):
     return out
 
 
+def _targets_from_env(env):
+    """从 /env 里解析出需要在容器内验证的端点：[(kind, host, port)]。"""
+    targets = []
+    redis_url = str(env.get("KB_DIST_REDIS_URL") or "").strip()
+    if redis_url:
+        parsed = urllib.parse.urlsplit(
+            redis_url if "://" in redis_url else "redis://" + redis_url)
+        if parsed.hostname:
+            targets.append(("redis", parsed.hostname, parsed.port or 6379))
+    kafka = str(env.get("KB_DIST_KAFKA_BROKERS") or "").split(",")[0].strip()
+    if kafka:
+        host, _, port = kafka.rpartition(":")
+        targets.append(("kafka", host.strip("[]") or kafka, int(port or 9092)))
+    db_host = str(env.get("KB_DB_HOST") or "").strip()
+    if db_host:
+        targets.append(("mysql", db_host, int(env.get("KB_DB_PORT") or 3306)))
+    return targets
+
+
+def _probe_network(image, targets, netmode):
+    """在指定网络模式下跑一次容器出网自检，返回 (是否通过, 输出)。"""
+    spec = ",".join(f"{kind}={host}:{port}" for kind, host, port in targets)
+    cmd = ["docker", "run", "--rm", "--network", netmode, "--entrypoint", "python",
+           "-e", f"KB_PROBE_TARGETS={spec}", "-e", f"KB_PROBE_B64={PROBE_B64}",
+           image, "-c", PROBE_CODE]
+    r = _run(cmd, check=False, capture=True, quiet=True)
+    return r.returncode == 0, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
+def _probe_host(targets, timeout=4):
+    """宿主机侧连通性（用于区分「容器被劫持」和「目标根本不可达」）。"""
+    out = []
+    for kind, host, port in targets:
+        try:
+            s = socket.create_connection((host, port), timeout)
+            s.close()
+            out.append((kind, host, port, True, ""))
+        except Exception as exc:
+            out.append((kind, host, port, False, f"{type(exc).__name__}: {exc}"))
+    return out
+
+
+def _print_net_fixes():
+    _log("  1) 中间件是否在运行：Redis 6379 / Kafka 9092 所在机器执行 docker ps")
+    _log("  2) 那台机器的防火墙是否放行了本机（只放行 A 的话，其它机器都连不上）：")
+    _log("     Windows 管理员: New-NetFirewallRule -DisplayName KB-Cluster-Allow-Tailnet "
+         "-Direction Inbound -Protocol TCP -LocalPort 6379,9092,3306 "
+         "-RemoteAddress 100.64.0.0/10 -Action Allow")
+    _log("     Linux: sudo ufw allow from 100.64.0.0/10 to any port 6379,9092 proto tcp")
+    _log("  3) 梯子 TUN/全局模式：给 Tailnet 加直连规则，Clash 示例 "
+         "IP-CIDR,100.64.0.0/10,DIRECT（IPv6: fd7a:115c:a1e0::/48）")
+    _log("  4) 本机 Docker 不支持 host 网络时，只能靠第 2、3 条解决")
+
+
 def cmd_join(args):
     if not _docker_ok():
         raise RuntimeError("本机未找到 docker，无法加入计算集群")
@@ -666,6 +858,32 @@ def cmd_join(args):
         raise RuntimeError("缺少数据库口令：用 --db-password / KB_DB_PASSWORD 提供，"
                            "或让 seed 不带 --no-share-password 运行")
 
+    # 容器出网自检：梯子的 TUN/全局模式常只放行宿主机，容器流量会被吞掉
+    targets = _targets_from_env(env)
+    netmode = args.net or "auto"
+    if netmode == "auto":
+        _log("自检：容器能否访问 Redis / Kafka / MySQL ...")
+        ok, out = _probe_network(env["KB_IMAGE"], targets, "bridge")
+        for line in out.splitlines():
+            _log(line)
+        if ok:
+            netmode = "bridge"
+            _log("自检通过（bridge 网络）")
+        else:
+            _log("bridge 网络不通，改用 host 网络重试（可绕过梯子对容器流量的劫持）...")
+            ok2, out2 = _probe_network(env["KB_IMAGE"], targets, "host")
+            for line in out2.splitlines():
+                _log(line)
+            if ok2:
+                netmode = "host"
+                _log("host 网络可用，已自动切换")
+            else:
+                _log("容器在 bridge 与 host 两种网络下都连不上集群，逐项检查：")
+                _print_net_fixes()
+                raise RuntimeError("容器无法访问 Redis / Kafka / MySQL")
+    else:
+        _log(f"按指定网络模式启动：{netmode}")
+
     _run(["docker", "rm", "-f", CONTAINER], check=False, capture=True)
     run_env = [
         "-e", f"KB_DB_HOST={env['KB_DB_HOST']}",
@@ -681,7 +899,7 @@ def cmd_join(args):
         "-e", f"KB_DIST_WORKERS={args.workers}",
     ]
     _run(["docker", "run", "-d", "--name", CONTAINER, "--restart", "unless-stopped",
-          *run_env, env["KB_IMAGE"]])
+          "--network", netmode, *run_env, env["KB_IMAGE"]])
     _log(f"节点 {args.name} 的 Worker 已启动（{args.workers} 进程）")
 
     time.sleep(6)
@@ -700,6 +918,84 @@ def cmd_join(args):
         _log(f"警告：节点注册失败（不影响 Worker 运行）：{exc}")
 
     _log("查看日志：docker logs -f " + CONTAINER)
+
+
+def _tun_summary():
+    """列出代理环境变量与疑似 VPN/TUN 网卡，便于定位梯子干扰。"""
+    lines = []
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                 "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        val = os.environ.get(name)
+        if val:
+            lines.append(f"  {name}={val}")
+    if not lines:
+        lines.append("  未设置代理环境变量")
+    tun = []
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=5).stdout
+            names = [l.split(":")[0] for l in out.splitlines() if l and not l[0].isspace()]
+            tun = [n for n in names if n.startswith(("utun", "tun", "tap", "wg"))]
+        elif os.name == "nt":
+            out = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=8,
+                                 encoding="gbk", errors="replace").stdout
+            tun = [l.strip().rstrip(":") for l in out.splitlines()
+                   if any(k in l for k in ("Tailscale", "TUN", "Clash", "VPN", "Wintun"))]
+        else:
+            out = subprocess.run(["ip", "-o", "link"], capture_output=True, text=True,
+                                 timeout=5).stdout
+            tun = [l.split(":")[1].strip() for l in out.splitlines()
+                   if any(k in l for k in ("tun", "tap", "utun", "wg"))]
+    except Exception:
+        pass
+    lines.append("  疑似 VPN/TUN 网卡：" + (", ".join(dict.fromkeys(tun)) if tun else "未发现"))
+    return lines
+
+
+def cmd_doctor(args):
+    """诊断本机到集群中间件的连通性：宿主机 / 容器 bridge / 容器 host 三层对比。"""
+    if not _docker_ok():
+        raise RuntimeError("本机未找到 docker")
+    base = f"http://{args.seed}:{SEED_PORT}"
+    _log(f"诊断目标：种子 {base}")
+    env = _env_from_seed(base)
+    image = env.get("KB_IMAGE", IMAGE_NAME)
+    if _run(["docker", "image", "inspect", image], check=False, capture=True,
+            quiet=True).returncode != 0:
+        raise RuntimeError(f"本机没有镜像 {image}，请先执行一次 join（或用 --image 指定）")
+    targets = _targets_from_env(env)
+
+    _log("代理与网卡：")
+    for line in _tun_summary():
+        _log(line)
+
+    _log("宿主机直连（不经容器）：")
+    host_res = _probe_host(targets)
+    for kind, host, port, ok, err in host_res:
+        _log(f"  {'OK  ' if ok else 'FAIL'} {kind:<6} {host}:{port}  {err}".rstrip())
+
+    _log("容器内（bridge 网络）：")
+    ok_bridge, out_bridge = _probe_network(image, targets, "bridge")
+    for line in out_bridge.splitlines():
+        _log(line)
+    _log("容器内（host 网络）：")
+    ok_host, out_host = _probe_network(image, targets, "host")
+    for line in out_host.splitlines():
+        _log(line)
+
+    host_ok = all(r[3] for r in host_res)
+    if ok_bridge:
+        _log("结论：容器出网正常，bridge 网络即可，无需处理。")
+        return
+    if ok_host and host_ok:
+        _log("结论：bridge 不通、host 通 —— 梯子 TUN 劫持了容器流量。")
+        _log("      join 会自动切 host 网络；建议再给梯子加直连规则彻底消除。")
+    elif host_ok:
+        _log("结论：宿主机通、容器两种网络都不通 —— Docker 出网被拦截（TUN/防火墙/MTU）。")
+    else:
+        _log("结论：宿主机自己都连不上目标 —— 中间件未运行，或对端防火墙未放行本机。")
+    _log("修复建议：")
+    _print_net_fixes()
 
 
 def cmd_status(args):
@@ -746,7 +1042,13 @@ def main():
     sp.add_argument("--name", default="", help="本节点名称，如 B / C / D（默认取主机名）")
     sp.add_argument("--db-password", default="", help="数据库口令（可省略，由 seed 下发）")
     sp.add_argument("--workers", type=int, default=4, help="Worker 进程数，默认 4")
+    sp.add_argument("--net", choices=("auto", "bridge", "host"), default="auto",
+                    help="容器网络模式；auto 表示自检失败时自动切 host（绕过梯子劫持）")
     sp.set_defaults(func=cmd_join)
+
+    sp = sub.add_parser("doctor", help="诊断本机到 Redis/Kafka/MySQL 的连通性")
+    sp.add_argument("--seed", required=True, help="种子节点 IP")
+    sp.set_defaults(func=cmd_doctor)
 
     sp = sub.add_parser("status", help="查看集群节点")
     sp.add_argument("--seed", required=True, help="种子节点 IP")

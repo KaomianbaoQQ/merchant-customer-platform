@@ -22,20 +22,37 @@ from . import 库存, 状态, 消息
 from .配置 import settings
 
 
-def prepare():
-    """启动前建表并从 MySQL 同步库存种子。"""
-    from 售后.order import ensure_tables as ensure_order_tables
-    from 公共.inventory import ensure_tables as ensure_stock_tables
+def _retry(fn, tries=8, delay=5, label="启动"):
+    """网络/中间件尚未就绪时重试，避免容器一启动就 crash-loop。"""
+    last = None
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception as exc:
+            last = exc
+            print(f"[worker] {label}失败（{i + 1}/{tries}）：{exc}", flush=True)
+            if i + 1 < tries:
+                time.sleep(delay)
+    raise last
 
-    ok, msg = ensure_order_tables()
-    if not ok:
-        raise RuntimeError(f"订单表初始化失败：{msg}")
-    ok, msg = ensure_stock_tables()
-    if not ok:
-        raise RuntimeError(f"库存表初始化失败：{msg}")
-    ok, msg, count = 库存.seed_from_mysql(force=False)
-    print(f"[worker] {msg}", flush=True)
-    return count
+
+def prepare():
+    """启动前建表并从 MySQL 同步库存种子（带重试：开机时网络可能还没就绪）。"""
+    def _once():
+        from 售后.order import ensure_tables as ensure_order_tables
+        from 公共.inventory import ensure_tables as ensure_stock_tables
+
+        ok, msg = ensure_order_tables()
+        if not ok:
+            raise RuntimeError(f"订单表初始化失败：{msg}")
+        ok, msg = ensure_stock_tables()
+        if not ok:
+            raise RuntimeError(f"库存表初始化失败：{msg}")
+        ok, msg, count = 库存.seed_from_mysql(force=False)
+        print(f"[worker] {msg}", flush=True)
+        return count
+
+    return _retry(_once, label="连接 MySQL/初始化")
 
 
 def handle(payload, owner=""):
@@ -72,7 +89,12 @@ def handle(payload, owner=""):
             reservation_id="poc:" + rid,
         )
         if ok:
-            库存.commit(rid)
+            try:
+                库存.commit(rid)
+            except Exception as exc:
+                # 订单已落库，但预占没清掉、状态也没写。交给上层退出重启+消息重投，
+                # 由抢占锁与状态判重兜底（宁可重投，也不静默丢单）。
+                raise 状态.RedisUnavailable(f"库存提交失败：{exc}") from exc
             状态.set_status(rid, "done", order_ids=order_ids, message=msg)
             return "done:" + str(len(order_ids or []))
 
@@ -111,6 +133,10 @@ def run(worker_id, node_name=None):
                     rid = str((record.value or {}).get("request_id") or "")
                     try:
                         result = handle(record.value, owner=owner)
+                    except 状态.RedisUnavailable as exc:
+                        # 不能当成单条失败继续往下跑：位点一提交，这批订单就静默丢了。
+                        print(f"[{owner}] Redis 不可达，停止消费以免丢单：{exc}", flush=True)
+                        raise
                     except Exception as exc:
                         result = "error:" + str(exc)[:120]
                         if rid:
@@ -122,10 +148,16 @@ def run(worker_id, node_name=None):
                         rate = total / max(0.001, time.time() - started)
                         print(f"[{owner}] 已处理 {total} 条，{rate:.1f} 条/秒", flush=True)
             consumer.commit()
+    except 状态.RedisUnavailable:
+        # 退出码 75：让容器重启策略接管，未提交的位点会重新投递
+        sys.exit(75)
     except KeyboardInterrupt:
         pass
     finally:
-        consumer.close()
+        try:
+            consumer.close()
+        except Exception:
+            pass
 
 
 def main():
@@ -144,8 +176,21 @@ def main():
         p.start()
         processes.append(p)
     try:
-        for p in processes:
-            p.join()
+        # 监督：任一进程异常退出就整体退出，交给容器 --restart 重启并重投未提交消息
+        while True:
+            for p in processes:
+                p.join(0.5)
+                if p.exitcode is not None and p.exitcode != 0:
+                    print(f"[worker] 进程 {p.name} 异常退出（exitcode={p.exitcode}），"
+                          f"停止全部进程以便容器重启", flush=True)
+                    for q in processes:
+                        if q.is_alive():
+                            q.terminate()
+                    for q in processes:
+                        q.join(timeout=10)
+                    sys.exit(p.exitcode)
+            if not any(p.is_alive() for p in processes):
+                break
     except KeyboardInterrupt:
         for p in processes:
             p.terminate()
