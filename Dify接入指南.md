@@ -299,7 +299,7 @@ curl -s -X POST http://localhost/v1/workflows/run \
 
 ```bash
 python main.py
-# 或双击 启动.command
+# 或双击 一键启动全部.command
 ```
 
 打开客户商城 → 商品详情 → **咨询这件商品**，问一句试试；再进「我的订单」→ 售后，问「我要退货」。工作流答不上来的时候，先去 Dify 的 **日志与标注** 里看那一次运行卡在哪个节点——比在项目里瞎猜快得多。

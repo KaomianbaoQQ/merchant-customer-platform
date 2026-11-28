@@ -286,50 +286,6 @@ def change_password(user_id=None, user_name=None, new_password=None, password2=N
     finally:
         conn.close()
 
-def reset_password_by_name(user_name, new_password, password2=None, sex=None, address=None):
-    """忘记密码：未登录状态下，凭「姓名 + 性别 / 收货地址（相似匹配）」核对身份后重置密码。
-
-    用于登录页「忘记密码」入口；与 change_password 的区别是调用方此刻没有登录态，
-    只能提供姓名，由姓名反查账号再做资料核对。
-    返回 (是否成功, 提示信息)。
-    """
-    from 公共.accounts import _hash_password, password_matches, validate_password
-
-    name = str(user_name or "").strip()
-    if len(name) < 2:
-        return False, "请填写账号姓名"
-    ok, msg = validate_password(new_password, password2)
-    if not ok:
-        return False, msg
-
-    uid = _resolve_id_by_name(name)
-    if uid is None:
-        return False, f"姓名「{name}」不存在，请确认后重试"
-
-    ok, msg = verify_profile(uid, sex=sex, address=address)
-    if not ok:
-        return False, msg
-
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT password FROM `user` WHERE id=%s", (uid,))
-            row = cur.fetchone()
-            if not row:
-                return False, "账号不存在"
-            same, _ = password_matches(new_password, row.get("password"))
-            if same:
-                return False, "新密码不能与原密码相同"
-            cur.execute("UPDATE `user` SET password=%s WHERE id=%s",
-                        (_hash_password(new_password), uid))
-        conn.commit()
-        return True, "密码已重置，请用新密码登录"
-    except Exception as e:
-        conn.rollback()
-        return False, f"重置失败：{e}"
-    finally:
-        conn.close()
-
 def register_user(name, password, age=None, sex="未知", password2=None, email=None):
     """
     客户注册：写入 cs.user（id 自增），返回 (是否成功, 用户信息 或 None, 提示)。

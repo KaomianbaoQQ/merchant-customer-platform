@@ -8,6 +8,7 @@ from flask import Blueprint, jsonify, request
 
 from 公共 import store
 from 公共 import behavior
+from ..common import resolve_user
 
 bp = Blueprint("products", __name__, url_prefix="/api")
 
@@ -40,14 +41,15 @@ def api_product_view(pid):
     if views is None:
         return jsonify({"ok": False, "error": "商品不存在"}), 404
     data = request.get_json(silent=True) or {}
-    user = data.get("user") or {}
-    uid = str(user.get("id") or "").strip()
+    # 浏览行为只归到令牌身份上；身份缺失就只涨浏览量，不写埋点
+    user = resolve_user(data.get("user"))
+    uid = str((user or {}).get("id") or "").strip()
     if uid:
         product = store.get_product(pid, include_offline=True) or {}
         behavior.record(
             uid, "view", product_id=pid,
             product_name=product.get("name") or "",
             merchant_id=str(product.get("owner_id") or ""),
-            user_name=str(user.get("name") or ""),
+            user_name=str((user or {}).get("name") or ""),
         )
     return jsonify({"ok": True, "views": views})

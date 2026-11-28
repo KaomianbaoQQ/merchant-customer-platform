@@ -4,8 +4,8 @@
 与顾客在线沟通。商品与客户前端共用同一套数据，商家上架后客户立即可见。
 
 > 商户后台的页面与接口已统一到项目主后端（Flask）中，不再单独维护第二个服务。
-> 知识库同步（Dify 等）已从界面移除，仅保留不可见的预留接口
-> `syncKnowledgeBase()` → `POST /api/merchant/knowledge/update`。
+> 知识库同步由商品增删改自动触发（`POST /api/merchant/knowledge/update`），
+> 需要商户令牌且只能操作自己名下的商品。
 
 ## 快速开始
 
@@ -126,8 +126,14 @@
 | POST | `/refunds/<id>/status` | 处理退款（`status=next` 自动推进，或 requested/returning/delivering/received/refunded/rejected） |
 | GET | `/chats` | 顾客会话列表 |
 | GET | `/chats/thread?user_id=&merchant_id=` | 单个会话（读取后自动已读） |
+| GET | `/chats/search?q=` | 按顾客名 / 消息内容搜索会话 |
+| POST | `/chats/clear-intent` | 清除某个会话的「要退货」标记 |
 | POST | `/chats/reply` | 回复顾客 |
-| POST | `/knowledge/update` | 知识库同步（预留，暂未实现） |
+| GET | `/inventory` | 全部 SKU 库存 |
+| POST | `/inventory/<product_id>` | 调整库存（补货 / 盘亏，含未支付预占时不可扣到负数） |
+| GET | `/analytics/customers` | 顾客画像 / 购买可能性 |
+| GET | `/analytics/purchase` | 购买预测 |
+| POST | `/knowledge/update` | 知识库同步（商品增删改自动触发，仅限本人商品） |
 
 客户后端（同一 Flask 应用）另提供：
 

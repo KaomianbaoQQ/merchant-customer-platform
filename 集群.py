@@ -69,6 +69,7 @@ A（种子节点，一条命令）:
 """
 import argparse
 import base64
+import hmac
 import html
 import http.server
 import json
@@ -82,6 +83,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -195,6 +197,20 @@ def _log(msg):
     print(f"[集群] {msg}", flush=True)
 
 
+def _mask_url_password(url):
+    """把 redis://:口令@host:port/0 里的口令换成 ***（日志/终端提示用）。"""
+    try:
+        parsed = urllib.parse.urlsplit(url if "://" in url else "redis://" + url)
+        if not parsed.password:
+            return url
+        tail = parsed.hostname or ""
+        if parsed.port:
+            tail += f":{parsed.port}"
+        return f"{parsed.scheme}://{parsed.username or ''}:***@{tail}{parsed.path or ''}"
+    except Exception:
+        return url
+
+
 def _mask(cmd):
     out = []
     hide_next = False
@@ -204,7 +220,7 @@ def _mask(cmd):
             out.append("***")
             hide_next = False
             continue
-        if s == "-p":
+        if s in ("-p", "--requirepass"):
             out.append(s)
             hide_next = True
             continue
@@ -213,6 +229,9 @@ def _mask(cmd):
             continue
         if s.startswith("KB_DB_PASSWORD=") or s.startswith("--password="):
             out.append(s.split("=", 1)[0] + "=***")
+            continue
+        if s.startswith("KB_DIST_REDIS_URL="):
+            out.append("KB_DIST_REDIS_URL=" + _mask_url_password(s.split("=", 1)[1]))
             continue
         if s.startswith("KB_PROBE_B64="):
             out.append("KB_PROBE_B64=***")
@@ -589,6 +608,59 @@ def _gen_password(length=20):
 
 
 # --------------------------------------------------------------------------
+# 集群令牌：8899 种子服务的接口凭证
+#   KB_CLUSTER_TOKEN 环境变量 > 集群状态.json 的 token > 新生成并写回状态文件
+# 只下发在「加入命令」里；/health 与只读状态页保持开放，方便探活和浏览器查看。
+# --------------------------------------------------------------------------
+
+def _cluster_token():
+    token = (os.environ.get("KB_CLUSTER_TOKEN") or "").strip()
+    if token:
+        return token
+    state = _load_state()
+    token = str(state.get("token") or "").strip()
+    if token:
+        return token
+    token = secrets.token_urlsafe(24)
+    state["token"] = token
+    _save_state(state)
+    return token
+
+
+def _seed_api(base, path, token=""):
+    """给需要令牌的 seed 接口拼上 ?token=（/health 与 / 不需要）。"""
+    token = (token or _cluster_token()).strip()
+    if not token:
+        return base + path
+    sep = "&" if "?" in path else "?"
+    return f"{base}{path}{sep}token={urllib.parse.quote(token, safe='')}"
+
+
+def _url_password(url):
+    """从 redis://:<口令>@host:port/0 里取口令（取不到返回空串）。"""
+    try:
+        parsed = urllib.parse.urlsplit(url if "://" in url else "redis://" + url)
+        return urllib.parse.unquote(parsed.password or "")
+    except Exception:
+        return ""
+
+
+def _redis_password():
+    """A 本机 Redis 的口令：KB_REDIS_PASSWORD > 状态文件 > 新生成并写回。"""
+    env = (os.environ.get("KB_REDIS_PASSWORD") or "").strip()
+    if env:
+        return env
+    state = _load_state()
+    pw = str(state.get("redis_password") or "")
+    if pw:
+        return pw
+    pw = secrets.token_urlsafe(18)
+    state["redis_password"] = pw
+    _save_state(state)
+    return pw
+
+
+# --------------------------------------------------------------------------
 # 节点命名：所有机器执行的是同一条命令，名字由种子服务按到达顺序分配
 #   A = 种子节点本身，第一台加入的叫 B，之后 C、D ...
 #   同一台机器重跑同一条命令会拿回原来的名字（按来源 IP 复用），不会越加越多
@@ -668,7 +740,7 @@ def _ask_count(default, total_machines=True):
         print("  请输入 1-99 之间的数字，或直接回车用默认值。", flush=True)
 
 
-def _join_commands(advertise, hosts=None):
+def _join_commands(advertise, hosts=None, token=""):
     """返回 (Windows 自包含块, macOS/Linux 一行)。
 
     两个关键设计：
@@ -681,6 +753,9 @@ def _join_commands(advertise, hosts=None):
 
     Windows 块只依赖系统自带 PowerShell 5.1：全 ASCII、不用 && / || / 三元，
     只输出这一种写法，避免两种语法被一起粘进去。
+
+    令牌：/env、/image、/slot、/nodes 都要求鉴权，所以下载地址直接拼上 ?token=。
+    /health 是探测用的，不需要令牌。
     """
     hosts = list(hosts or _candidate_hosts(advertise))
     if not hosts:
@@ -705,7 +780,7 @@ def _join_commands(advertise, hosts=None):
         "}",
         "if ($h) {",
         '  Write-Host "[KB] using A at $h" -ForegroundColor DarkGray',
-        '  curl.exe --noproxy * -fsSL --connect-timeout 10 "http://$h`:$p/i.ps1" -o "$env:TEMP\\kb-join.ps1"',
+        '  curl.exe --noproxy * -fsSL --connect-timeout 10 "http://$h`:$p/i.ps1?token=__TOKEN__" -o "$env:TEMP\\kb-join.ps1"',
         '  if ($LASTEXITCODE -eq 0) { powershell -nop -ep bypass -File "$env:TEMP\\kb-join.ps1" }',
         "  else { Write-Host '[KB] download failed - run this block again' -ForegroundColor Yellow }",
         "} else {",
@@ -718,13 +793,21 @@ def _join_commands(advertise, hosts=None):
         "}",
     ])
     if len(hosts) == 1:
-        sh = (f"curl --noproxy '*' -fsSL --connect-timeout 4 {base}/i "
+        sh = (f"curl --noproxy '*' -fsSL --connect-timeout 4 {base}/i?token=__TOKEN__ "
               f"-o /tmp/kb-join.sh && sh /tmp/kb-join.sh")
     else:
         tries = " || ".join(
-            f"curl --noproxy '*' -fsSL --connect-timeout 3 http://{h}:{SEED_PORT}/i -o /tmp/kb-join.sh"
+            f"curl --noproxy '*' -fsSL --connect-timeout 3 http://{h}:{SEED_PORT}/i?token=__TOKEN__ -o /tmp/kb-join.sh"
             for h in hosts)
         sh = f"({tries}) && sh /tmp/kb-join.sh"
+    token = (token or "").strip()
+    if token:
+        win = win.replace("__TOKEN__", token)
+        sh = sh.replace("__TOKEN__", token)
+    else:
+        # 没有令牌（极少数：状态文件还没生成）：去掉参数，避免给出必然 403 的命令
+        win = win.replace("?token=__TOKEN__", "")
+        sh = sh.replace("?token=__TOKEN__", "")
     return win, sh
 
 
@@ -780,12 +863,21 @@ def _verify_mysql_account(password, host):
     return r.returncode == 0, (r.stderr or "").strip()[:200]
 
 
-def _redis_ping(host="127.0.0.1", port=None):
-    """发一次真实 PING，确认 Redis 能应答（端口被监听不等于能用）。"""
+def _redis_ping(host="127.0.0.1", port=None, password=""):
+    """发一次真实 PING，确认 Redis 能应答（端口被监听不等于能用）。
+
+    Redis 设了口令时必须先 AUTH，否则只会拿到 -NOAUTH。
+    """
     port = port or REDIS_PORT
     try:
         with socket.create_connection((host, port), 3) as s:
             s.settimeout(3)
+            if password:
+                cmd = ("*2\r\n$4\r\nAUTH\r\n$%d\r\n%s\r\n"
+                       % (len(password), password)).encode("utf-8")
+                s.sendall(cmd)
+                if b"+OK" not in s.recv(128):
+                    return False
             s.sendall(b"*1\r\n$4\r\nPING\r\n")
             return b"PONG" in s.recv(128)
     except Exception:
@@ -798,17 +890,21 @@ def _ensure_local_redis(advertise):
     集群的全部共享状态（库存预占、抢占锁、订单状态、节点心跳、消息队列）
     都放在这里，因此它不能落在临时机器上。
     本机已有 Redis 就复用；没有就用容器起一个，开启 AOF，重启不丢预占。
-    """
-    if _redis_ping():
-        _log(f"本机 Redis 已在运行（127.0.0.1:{REDIS_PORT}），直接复用")
-        return
 
-    # 端口被占但 PING 不通：多半是设了密码的 Redis，不能再起一个抢端口
+    返回 Redis 口令（容器用 --requirepass 启动，节点靠 redis://:<口令>@ 连接）。
+    """
+    password = _redis_password()
+    if _redis_ping(password=password):
+        _log(f"本机 Redis 已在运行（127.0.0.1:{REDIS_PORT}），直接复用")
+        return password
+
+    # 端口被占但 PING 不通：多半是另一个设了不同口令的 Redis，不能再起一个抢端口
     try:
         socket.create_connection(("127.0.0.1", REDIS_PORT), 2).close()
         raise RuntimeError(
-            f"本机 {REDIS_PORT} 端口已被占用，但无密码 PING 不通（可能设了密码）。"
-            f"请用 --redis-url redis://:<口令>@<主机>:{REDIS_PORT}/0 指定它")
+            f"本机 {REDIS_PORT} 端口已被占用，但用当前口令 PING 不通（可能设了别的密码）。"
+            f"请设置 KB_REDIS_PASSWORD 为它的口令，"
+            f"或改用 --redis-url redis://:<口令>@<主机>:{REDIS_PORT}/0 指定它")
     except RuntimeError:
         raise
     except Exception:
@@ -824,20 +920,21 @@ def _ensure_local_redis(advertise):
             _log(f"Redis 容器 {REDIS_CONTAINER} 已存在但未运行，正在启动 ...")
             _run(["docker", "start", REDIS_CONTAINER], capture=True)
     else:
-        _log("在 A 上启动 Redis 容器（库存 / 锁 / 订单状态 / 消息队列共用）...")
+        _log("在 A 上启动 Redis 容器（库存 / 锁 / 订单状态 / 消息队列共用，已设口令）...")
         _run(["docker", "run", "-d", "--name", REDIS_CONTAINER,
               "--restart", "unless-stopped",
-              "-p", f"{REDIS_PORT}:6379",
+              "-p", f"0.0.0.0:{REDIS_PORT}:6379",
               "-v", f"{REDIS_VOLUME}:/data",
               REDIS_IMAGE, "redis-server",
+              "--requirepass", password,
               "--appendonly", "yes",
               "--maxmemory", "512mb",
               "--maxmemory-policy", "noeviction"])
 
     for _ in range(20):
-        if _redis_ping():
-            _log(f"Redis 就绪：{advertise}:{REDIS_PORT}")
-            return
+        if _redis_ping(password=password):
+            _log(f"Redis 就绪：{advertise}:{REDIS_PORT}（需要口令）")
+            return password
         time.sleep(1)
     logs = _run(["docker", "logs", "--tail", "20", REDIS_CONTAINER],
                 check=False, capture=True)
@@ -850,8 +947,8 @@ def _ensure_remote_redis(url):
     parsed = urllib.parse.urlsplit(url if "://" in url else "redis://" + url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or REDIS_PORT
-    if not _redis_ping(host, port):
-        raise RuntimeError(f"外部 Redis {host}:{port} 无响应；"
+    if not _redis_ping(host, port, _url_password(url)):
+        raise RuntimeError(f"外部 Redis {host}:{port} 无响应（或口令不对）；"
                            f"请先启动它，或不传 --redis-url 用 A 本机 Redis")
     _log(f"外部 Redis 可用：{host}:{port}")
 
@@ -941,9 +1038,9 @@ $RT info >/dev/null 2>&1 || die "$RT 未运行，请先启动（Linux: sudo syst
 
 ENVFILE=$(mktemp)
 if command -v curl >/dev/null 2>&1; then
-  curl --noproxy '*' -fsS "$SEED/env" -o "$ENVFILE" || die "连不上种子节点（确认 A 上 seed 仍在运行、网络没有中断）"
+  curl --noproxy '*' -fsS "$SEED/env?token=__TOKEN__" -o "$ENVFILE" || die "连不上种子节点（确认 A 上 seed 仍在运行、网络没有中断）"
 else
-  wget -qO "$ENVFILE" "$SEED/env" || die "连不上种子节点（确认 A 上 seed 仍在运行、网络没有中断）"
+  wget -qO "$ENVFILE" "$SEED/env?token=__TOKEN__" || die "连不上种子节点（确认 A 上 seed 仍在运行、网络没有中断）"
 fi
 get() { sed -n "s/^$1=//p" "$ENVFILE" | head -n 1 | tr -d '\r'; }
 IMAGE=$(get KB_IMAGE)
@@ -967,7 +1064,7 @@ if [ -z "$DB_PASS" ]; then DB_PASS="${KB_DB_PASSWORD:-}"; fi
 NODE="${KB_NODE_NAME:-}"
 if [ -z "$NODE" ]; then
   HN=$(hostname 2>/dev/null | tr -d '"\\' || echo unknown)
-  SLOT=$(curl --noproxy '*' -fsS -X POST "$SEED/slot" -H 'Content-Type: application/json' \
+  SLOT=$(curl --noproxy '*' -fsS -X POST "$SEED/slot?token=__TOKEN__" -H 'Content-Type: application/json' \
          -d "{\"hostname\":\"$HN\"}" 2>/dev/null \
          | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
   NODE="$SLOT"
@@ -997,9 +1094,9 @@ if [ "$NEED_IMAGE" = "1" ]; then
   fi
   TAR="${TMPDIR:-/tmp}/kb-worker.tar"
   if command -v curl >/dev/null 2>&1; then
-    curl --noproxy '*' -fsS "$SEED/image" -o "$TAR" || die "镜像下载失败"
+    curl --noproxy '*' -fsS "$SEED/image?token=__TOKEN__" -o "$TAR" || die "镜像下载失败"
   else
-    wget -qO "$TAR" "$SEED/image" || die "镜像下载失败"
+    wget -qO "$TAR" "$SEED/image?token=__TOKEN__" || die "镜像下载失败"
   fi
   say "加载镜像 ..."
   $RT load -i "$TAR" >/dev/null || die "$RT load 失败"
@@ -1064,7 +1161,7 @@ $RT logs --tail 12 "$CONTAINER" 2>&1 || true
 
 BODY=$(printf '{"name":"%s","workers":%s,"hostname":"%s"}' "$NODE" "$WORKERS" "$(hostname 2>/dev/null || echo unknown)")
 if command -v curl >/dev/null 2>&1; then
-  curl --noproxy '*' -fsS -X POST "$SEED/nodes" -H 'Content-Type: application/json' -d "$BODY" >/dev/null 2>&1 \
+  curl --noproxy '*' -fsS -X POST "$SEED/nodes?token=__TOKEN__" -H 'Content-Type: application/json' -d "$BODY" >/dev/null 2>&1 \
     && say "节点已注册到种子服务" || say "警告：节点注册失败（不影响 Worker 运行）"
 fi
 
@@ -1117,7 +1214,7 @@ Info "Docker $ver 就绪"
 # 2. 集群参数
 Info '获取集群参数 ...'
 try {
-    $resp = Invoke-WebRequest -Uri "$Seed/env" -UseBasicParsing -TimeoutSec 20
+    $resp = Invoke-WebRequest -Uri "$Seed/env?token=__TOKEN__" -UseBasicParsing -TimeoutSec 20
 } catch {
     Fail "连不上种子节点。请确认 Tailscale 已连接、A 上的 seed 仍在运行。原始错误：$($_.Exception.Message)"
 }
@@ -1136,7 +1233,7 @@ $nodeName = $env:KB_NODE_NAME
 if (-not $nodeName) {
     try {
         $slotBody = @{ hostname = $env:COMPUTERNAME } | ConvertTo-Json -Compress
-        $slot = Invoke-RestMethod -Method Post -Uri "$Seed/slot" -UseBasicParsing -TimeoutSec 20 `
+        $slot = Invoke-RestMethod -Method Post -Uri "$Seed/slot?token=__TOKEN__" -UseBasicParsing -TimeoutSec 20 `
             -ContentType 'application/json; charset=utf-8' `
             -Body ([Text.Encoding]::UTF8.GetBytes($slotBody))
         $nodeName = $slot.name
@@ -1172,7 +1269,7 @@ if ($needImage) {
         Info '首次加入：下载 Worker 镜像（约 47MB，请稍候）...'
     }
     try {
-        Invoke-WebRequest -Uri "$Seed/image" -OutFile $tar -UseBasicParsing -TimeoutSec 900
+        Invoke-WebRequest -Uri "$Seed/image?token=__TOKEN__" -OutFile $tar -UseBasicParsing -TimeoutSec 900
     } catch {
         Fail "镜像下载失败：$($_.Exception.Message)"
     }
@@ -1260,7 +1357,7 @@ $w = 4
 try { $w = [int]$workers } catch { $w = 4 }
 $body = @{ name = $nodeName; workers = $w; hostname = $env:COMPUTERNAME } | ConvertTo-Json -Compress
 try {
-    Invoke-RestMethod -Method Post -Uri "$Seed/nodes" -ContentType 'application/json; charset=utf-8' `
+    Invoke-RestMethod -Method Post -Uri "$Seed/nodes?token=__TOKEN__" -ContentType 'application/json; charset=utf-8' `
         -Body ([Text.Encoding]::UTF8.GetBytes($body)) -UseBasicParsing | Out-Null
     Info '节点已注册到种子服务'
 } catch {
@@ -1294,7 +1391,7 @@ call :probe
 if errorlevel 1 goto retry
 :download
 echo [KB] downloading join script ...
-curl.exe --noproxy * -fsSL --connect-timeout 10 "http://%H%:%P%/i.ps1" -o "%F%"
+curl.exe --noproxy * -fsSL --connect-timeout 10 "http://%H%:%P%/i.ps1?token=__TOKEN__" -o "%F%"
 if errorlevel 1 goto dlfail
 powershell -nop -ep bypass -File "%F%"
 exit /b %errorlevel%
@@ -1401,12 +1498,13 @@ def _lan_grant_hosts(hosts):
 class SeedContext:
     def __init__(self, advertise, password, share_password, redis_url, kafka_brokers,
                  mysql_host, allow_host, backend="redis", expect=0,
-                 hosts=None, redis_local=False):
+                 hosts=None, redis_local=False, redis_password="", token=""):
         self.advertise = advertise
         self.expect = int(expect or 0)
         self.password = password
         self.share_password = share_password
         self.redis_url = redis_url
+        self.redis_password = redis_password or _url_password(redis_url)
         self.kafka_brokers = kafka_brokers
         self.mysql_host = mysql_host
         self.allow_host = allow_host
@@ -1415,6 +1513,8 @@ class SeedContext:
         # Redis 跑在 A 本机时，给每个节点下发「它自己连得通的那个地址」，
         # 而不是固定一个 Tailscale 地址——这样没有 Tailscale 也能跑。
         self.redis_local = bool(redis_local)
+        # 种子服务令牌：/env、/config、/nodes、/image、/slot 都要校验它
+        self.token = token or _cluster_token()
         # 镜像 ID 也下发给节点：本地已有镜像但 ID 对不上，说明 A 重建过，
         # 节点会重新下载——否则修好的 Worker 逻辑永远传不过去。
         self.image_id = _image_id() or ""
@@ -1430,7 +1530,8 @@ class SeedContext:
         host = self.resolved_host(host)
         redis_url = self.redis_url
         if self.redis_local:
-            redis_url = f"redis://{host}:{REDIS_PORT}/0"
+            auth = f":{urllib.parse.quote(self.redis_password, safe='')}@" if self.redis_password else ""
+            redis_url = f"redis://{auth}{host}:{REDIS_PORT}/0"
         return {
             "mysql_host": host,
             "mysql_port": 3306,
@@ -1465,12 +1566,6 @@ class SeedContext:
 
 
 def _make_handler(ctx):
-    # 已经授权过的来源网段；新机器从没见过的网段进来时动态补一条
-    granted = set(_lan_grant_hosts(ctx.hosts))
-    if ctx.allow_host:
-        granted.add(str(ctx.allow_host))
-    grant_lock = threading.Lock()
-
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1494,6 +1589,22 @@ def _make_handler(ctx):
             if bom:
                 payload = b"\xef\xbb\xbf" + payload
             self._send(200, payload, ctype="text/plain; charset=utf-8")
+
+        def _authed(self):
+            """校验集群令牌：X-Seed-Token 头或 ?token=，常数时间比较。"""
+            want = str(getattr(ctx, "token", "") or "")
+            if not want:
+                return False
+            supplied = (self.headers.get("X-Seed-Token") or "").strip()
+            if not supplied:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                supplied = (query.get("token") or [""])[0].strip()
+            if not supplied:
+                return False
+            return hmac.compare_digest(supplied, want)
+
+        def _deny(self):
+            self._send(403, {"ok": False, "error": "seed 未授权"})
 
         def _req_host(self):
             """Host 头 → 这个节点实际连得到的 A 地址。
@@ -1520,6 +1631,11 @@ def _make_handler(ctx):
 
         def _do_get(self):
             path = self.path.split("?", 1)[0]
+            # 只读状态页与 /health 保持开放（A 本机探活、浏览器看进度都用它们）
+            if path not in ("/", "/index.html", "/health") and not self._authed():
+                _log(f"拒绝未授权访问：{path}（{self.client_address[0]}）")
+                self._deny()
+                return
             if path in ("/", "/index.html"):
                 self._send(200, _status_page(ctx.advertise), ctype="text/html; charset=utf-8")
             elif path == "/health":
@@ -1533,15 +1649,18 @@ def _make_handler(ctx):
                 self._script(JOIN_SH
                              .replace("__HOSTS__", " ".join(ctx.hosts))
                              .replace("__SEED__", f"http://{ctx.hosts[0]}:{SEED_PORT}")
+                             .replace("__TOKEN__", ctx.token)
                              .replace("__PROBE_B64__", PROBE_B64))
             elif path in ("/join.ps1", "/i.ps1"):
                 self._script(JOIN_PS1
                              .replace("__HOSTS__", ",".join(ctx.hosts))
                              .replace("__SEED__", f"http://{ctx.hosts[0]}:{SEED_PORT}")
+                             .replace("__TOKEN__", ctx.token)
                              .replace("__PROBE_B64__", PROBE_B64), bom=True)
             elif path in ("/join.cmd", "/i.cmd"):
                 self._script(JOIN_CMD.replace("__ADVERTISE__", ctx.hosts[0])
-                             .replace("__PORT__", str(SEED_PORT)))
+                             .replace("__PORT__", str(SEED_PORT))
+                             .replace("__TOKEN__", ctx.token))
             elif path == "/image":
                 if not IMAGE_TAR.exists():
                     self._send(404, {"error": "镜像文件不存在，请先在 A 执行 seed 导出"})
@@ -1575,25 +1694,19 @@ def _make_handler(ctx):
 
         def _do_post(self):
             path = self.path.split("?", 1)[0]
+            # 所有写入接口（/slot、/nodes）都必须带令牌：禁止请求触发任何授权动作
+            if not self._authed():
+                _log(f"拒绝未授权写入：{path}（{self.client_address[0]}）")
+                self._deny()
+                return
             if path == "/slot":
                 length = int(self.headers.get("Content-Length", "0"))
                 try:
                     info = json.loads(self.rfile.read(length) or b"{}")
                 except Exception:
                     info = {}
+                # MySQL 授权只在 seed 启动时按已知网段做，这里不再按来源动态 GRANT
                 name = _alloc_slot(self.client_address[0], str(info.get("hostname") or ""))
-                ip = self.client_address[0]
-                # 换了 Wi-Fi / 机器来自别的子网时，按来源补 MySQL 授权，
-                # 否则会出现「8899 通、3306 Access denied」这种半通状态。
-                subnet = ".".join(ip.split(".")[:3]) + ".%" if ip.count(".") == 3 else ""
-                if subnet and subnet not in granted:
-                    with grant_lock:
-                        if subnet not in granted:
-                            try:
-                                _ensure_mysql_account(ctx.password, [subnet])
-                                granted.add(subnet)
-                            except Exception as exc:
-                                _log(f"为网段 {subnet} 补 MySQL 授权失败：{exc}")
                 _log(f"分配节点名 {name}（{self.client_address[0]}）")
                 self._send(200, {"ok": True, "name": name})
                 return
@@ -1641,7 +1754,11 @@ def _status_page(advertise):
         note = ""
     missing = max(expect - online, 0) if expect else 0
     hosts = _candidate_hosts(advertise) or [advertise]
-    sh_cmd = _join_commands(advertise, hosts)[1]
+    token = _cluster_token()
+    sh_cmd = _join_commands(advertise, hosts, token)[1]
+    # 状态页是开放页面（不带令牌也能看），绝不能把令牌印进 HTML
+    if token:
+        sh_cmd = sh_cmd.replace(token, "<TOKEN-见A终端>")
     nxt = _next_slot_name(state)
 
     rows = []
@@ -1676,7 +1793,7 @@ def _status_page(advertise):
         sub = f"下一个加入的机器会拿到节点名 <b>{html.escape(nxt)}</b>"
         cmd_html = f"<pre>{html.escape(sh_cmd)}</pre>"
         tip = ("Windows 用终端里 <code>集群 invite</code> 打印的 PowerShell 那一段；"
-               "也可以直接下载 <a href='/i.ps1'>/i.ps1</a>。")
+               "<code>/i.ps1</code> 等下载地址需要带令牌，请用 <code>集群 invite</code> 给出的完整命令。")
     elif expect:
         head = "已全部到齐"
         sub = f"要加机器：先执行 <code>{CMD} --nodes {expect + 1}</code>"
@@ -1759,7 +1876,8 @@ a{{color:#4b6cf5}}
 def _print_invite(advertise, total, online=None, hosts=None):
     """打印「发给其他机器的那一条命令」。所有机器共用同一条，节点名自动分配。"""
     hosts = list(hosts or _candidate_hosts(advertise)) or [advertise]
-    win, sh = _join_commands(advertise, hosts)
+    token = _cluster_token()
+    win, sh = _join_commands(advertise, hosts, token)
     others = max(total - 1, 0)
     missing = None if online is None else max(total - online, 0)
     print("", flush=True)
@@ -1791,6 +1909,7 @@ def _print_invite(advertise, total, online=None, hosts=None):
           f"{_next_slot_name()}；对方不用填 IP、口令或名字。", flush=True)
     print(f"查看进度：{CMD} status", flush=True)
     print(f"加机器 / 改台数：{CMD} --nodes <总台数>（例如 {CMD} --nodes 3）", flush=True)
+    print("命令里已自带集群令牌（KB_CLUSTER_TOKEN）：只发给要加入的机器，不要外发到群聊 / 工单 / 截图。", flush=True)
     print("=" * 60, flush=True)
     print("", flush=True)
 
@@ -1932,11 +2051,13 @@ def cmd_seed(args):
     # 集群状态必须在常开的 A 上：B/C/D 只是临时算力
     if args.redis_url:
         redis_url = args.redis_url
+        redis_password = _url_password(redis_url)
         _ensure_remote_redis(redis_url)
     else:
-        _ensure_local_redis(advertise)
-        redis_url = f"redis://{advertise}:{REDIS_PORT}/0"
-        _log(f"集群状态与队列走 A 本机 Redis：{redis_url}")
+        redis_password = _ensure_local_redis(advertise)
+        auth = f":{urllib.parse.quote(redis_password, safe='')}@" if redis_password else ""
+        redis_url = f"redis://{auth}{advertise}:{REDIS_PORT}/0"
+        _log(f"集群状态与队列走 A 本机 Redis：{advertise}:{REDIS_PORT}（需要口令）")
 
     backend = args.backend
     kafka_brokers = ""
@@ -1971,12 +2092,15 @@ def cmd_seed(args):
         redis_url=redis_url, kafka_brokers=kafka_brokers,
         mysql_host=mysql_host, allow_host=args.allow_host, backend=backend,
         expect=total, hosts=hosts, redis_local=not args.redis_url,
+        redis_password=redis_password, token=_cluster_token(),
     )
 
     state["seed"] = advertise
     state["db_password"] = password
     state["allow_host"] = args.allow_host
     state["redis_url"] = redis_url
+    state["redis_password"] = redis_password
+    state["token"] = ctx.token
     state["backend"] = backend
     state["expect"] = total
     state["updated_at"] = int(time.time())
@@ -1990,7 +2114,10 @@ def cmd_seed(args):
                 f"端口 {SEED_PORT} 已被占用：可能已有种子服务在跑"
                 f"（{CMD} status 看一眼，或 {CMD} down 停掉后台服务）") from exc
         raise
-    _log(f"集群状态：Redis {redis_url}（在 A 上，B 关机不影响）")
+    _log(f"集群状态：Redis {advertise}:{REDIS_PORT}（在 A 上，B 关机不影响）")
+    _log(f"集群令牌：{ctx.token}（存于 {STATE_FILE.name}，可用 KB_CLUSTER_TOKEN 覆盖）")
+    print("令牌作用：/env、/config、/nodes、/image、/slot 都要校验它；"
+          "加入命令已自带令牌，不要外发（/health 与状态页保持开放）。", flush=True)
     _log(f"种子服务已启动，本机可用地址：{', '.join(hosts)}（Ctrl+C 停止，已加入的节点不受影响）")
     _print_invite(advertise, total, hosts=hosts)
     if ctx.share_password:
@@ -2033,7 +2160,12 @@ def _node_stats():
         import redis
     except Exception:
         return None
-    url = _load_state().get("redis_url") or f"redis://127.0.0.1:{REDIS_PORT}/0"
+    state = _load_state()
+    url = str(state.get("redis_url") or "")
+    pw = _url_password(url) or str(state.get("redis_password") or "")
+    if not url:
+        auth = f":{urllib.parse.quote(pw, safe='')}@" if pw else ""
+        url = f"redis://{auth}127.0.0.1:{REDIS_PORT}/0"
     try:
         r = redis.Redis.from_url(url, socket_timeout=3, socket_connect_timeout=3)
         stats = {}
@@ -2064,7 +2196,7 @@ def _live_nodes():
 def _online_count(advertise, timeout=5):
     """真正在算的节点数（含 A）。连不上返回 None。"""
     try:
-        raw = json.loads(_http_get(f"http://{advertise}:{SEED_PORT}/nodes",
+        raw = json.loads(_http_get(_seed_api(f"http://{advertise}:{SEED_PORT}", "/nodes"),
                                    timeout=timeout).decode("utf-8"))
         nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
     except Exception:
@@ -2093,6 +2225,8 @@ def _ctx_from_state(state, advertise, hosts):
         backend=state.get("backend") or "redis",
         expect=int(state.get("expect") or 0), hosts=hosts,
         redis_local=redis_host in local_names,
+        redis_password=str(state.get("redis_password") or ""),
+        token=str(state.get("token") or ""),
     )
 
 
@@ -2271,17 +2405,23 @@ def _http_get(url, timeout=15):
         return resp.read()
 
 
-def _http_post(url, data):
+def _join_token(args=None):
+    """CLI 侧令牌：--token > KB_CLUSTER_TOKEN > 状态文件（B 上通常用前两种）。"""
+    token = str(getattr(args, "token", "") or "").strip()
+    return token or _cluster_token()
+
+
+def _http_post(url, data, token=""):
     body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body,
-                                 headers={"Content-Type": "application/json"},
-                                 method="POST")
+    headers = {"Content-Type": "application/json"}
+    headers["X-Seed-Token"] = (token or _cluster_token()).strip()
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     with _OPENER.open(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _env_from_seed(base):
-    text = _http_get(base + "/env").decode("utf-8")
+def _env_from_seed(base, token=""):
+    text = _http_get(_seed_api(base, "/env", token)).decode("utf-8")
     out = {}
     for line in text.splitlines():
         if "=" in line:
@@ -2348,30 +2488,35 @@ def _print_net_fixes():
 def cmd_join(args):
     if not _docker_ok():
         raise RuntimeError("本机未找到 docker，无法加入计算集群")
+    token = _join_token(args)
+    if not token:
+        raise RuntimeError("缺少集群令牌：用 --token 或 KB_CLUSTER_TOKEN 提供"
+                           "（A 上 `集群 invite` 打印的命令里已自带令牌）")
     base = f"http://{args.seed}:{SEED_PORT}"
     _log(f"连接种子节点 {base}")
     if not args.name:
         try:
-            info = _http_post(base + "/slot", {"hostname": socket.gethostname()})
+            info = _http_post(base + "/slot", {"hostname": socket.gethostname()}, token)
             args.name = str(info.get("name") or "")
         except Exception:
             args.name = ""
         if not args.name:
             args.name = socket.gethostname()
         _log(f"本节点名由种子分配：{args.name}")
-    env = _env_from_seed(base)
+    env = _env_from_seed(base, token)
     for k in ("KB_IMAGE", "KB_DB_HOST", "KB_DIST_REDIS_URL"):
         if k not in env:
             raise RuntimeError(f"/env 返回异常，缺少 {k}")
     backend = env.get("KB_DIST_BACKEND") or "redis"
-    _log(f"集群参数：MySQL={env['KB_DB_HOST']} Redis={env['KB_DIST_REDIS_URL']} "
-         f"队列={backend}")
+    _log(f"集群参数：MySQL={env['KB_DB_HOST']} "
+         f"Redis={_mask_url_password(env['KB_DIST_REDIS_URL'])} 队列={backend}")
 
     r = _run(["docker", "image", "inspect", env["KB_IMAGE"]], check=False, capture=True)
     if r.returncode != 0:
         tmp_tar = ROOT / ".集群_镜像下载.tar"
         _log("从种子节点下载 Worker 镜像（约 47MB）...")
-        with urllib.request.urlopen(base + "/image", timeout=600) as resp, tmp_tar.open("wb") as f:
+        with urllib.request.urlopen(_seed_api(base, "/image", token), timeout=600) as resp, \
+                tmp_tar.open("wb") as f:
             shutil.copyfileobj(resp, f)
         _run(["docker", "load", "-i", str(tmp_tar)])
         tmp_tar.unlink(missing_ok=True)
@@ -2440,7 +2585,7 @@ def cmd_join(args):
 
     try:
         _http_post(base + "/nodes", {"name": args.name, "workers": args.workers,
-                                     "hostname": socket.gethostname()})
+                                     "hostname": socket.gethostname()}, token)
         _log("节点已注册到种子")
     except Exception as exc:
         _log(f"警告：节点注册失败（不影响 Worker 运行）：{exc}")
@@ -2486,7 +2631,11 @@ def cmd_doctor(args):
         raise RuntimeError("本机未找到 docker")
     base = f"http://{args.seed}:{SEED_PORT}"
     _log(f"诊断目标：种子 {base}")
-    env = _env_from_seed(base)
+    token = _join_token(args)
+    if not token:
+        raise RuntimeError("缺少集群令牌：用 --token 或 KB_CLUSTER_TOKEN 提供"
+                           "（A 上 `集群 invite` 打印的命令里已自带令牌）")
+    env = _env_from_seed(base, token)
     image = env.get("KB_IMAGE", IMAGE_NAME)
     if _run(["docker", "image", "inspect", image], check=False, capture=True,
             quiet=True).returncode != 0:
@@ -2530,7 +2679,14 @@ def cmd_status(args):
     seed = args.seed or _load_state().get("seed") or _advertise_ip()
     base = f"http://{seed}:{SEED_PORT}"
     try:
-        raw = json.loads(_http_get(base + "/nodes").decode("utf-8"))
+        raw = json.loads(_http_get(_seed_api(base, "/nodes", _join_token(args)))
+                         .decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            raise RuntimeError(
+                f"种子服务拒绝访问（令牌缺失或不对）：用 --token 或 KB_CLUSTER_TOKEN "
+                f"提供 A 上的令牌（在 A 执行 {CMD} invite 可看到带令牌的命令）")
+        raise RuntimeError(f"查询种子服务失败（HTTP {exc.code}）：{base}")
     except Exception:
         raise RuntimeError(f"连不上种子服务 {base}：先在 A 上运行 {CMD}（确认服务在跑、网络可达）")
     # 兼容旧格式（直接返回节点字典）
@@ -2625,12 +2781,13 @@ def cmd_invite(args):
 def cmd_middleware(args):
     """查看/启动 A 上的 Redis —— 集群全部共享状态都在这里。"""
     advertise = args.advertise or _advertise_ip()
-    _ensure_local_redis(advertise)
-    _log(f"Redis 地址：redis://{advertise}:{REDIS_PORT}/0")
-    _log(f"容器：{REDIS_CONTAINER}（数据卷 {REDIS_VOLUME}，AOF 已开启）")
+    redis_password = _ensure_local_redis(advertise)
+    _log(f"Redis 地址：redis://:{'***' if redis_password else ''}@{advertise}:{REDIS_PORT}/0")
+    _log(f"容器：{REDIS_CONTAINER}（数据卷 {REDIS_VOLUME}，AOF 已开启，已设口令）")
     try:
         import redis as _redis
-        r = _redis.Redis(host="127.0.0.1", port=REDIS_PORT, decode_responses=True)
+        r = _redis.Redis(host="127.0.0.1", port=REDIS_PORT, password=redis_password or None,
+                         decode_responses=True)
         used = (r.info("memory") or {}).get("used_memory_human", "?")
         _log(f"内存占用 {used}，键总数 {r.dbsize()}")
         try:
@@ -2754,6 +2911,7 @@ def main():
 
     sp = sub.add_parser("join", help="加入集群（本机有 Python 时使用）")
     sp.add_argument("--seed", required=True, help="种子节点 IP")
+    sp.add_argument("--token", default="", help="集群令牌；不填则取 KB_CLUSTER_TOKEN")
     sp.add_argument("--name", default="", help="本节点名称，如 B / C / D（默认取主机名）")
     sp.add_argument("--db-password", default="", help="数据库口令（可省略，由 seed 下发）")
     sp.add_argument("--workers", type=int, default=4, help="Worker 进程数，默认 4")
@@ -2763,10 +2921,12 @@ def main():
 
     sp = sub.add_parser("doctor", help="诊断本机到 Redis/MySQL 的连通性")
     sp.add_argument("--seed", default="", help="种子节点 IP（默认取 集群状态.json 里记录的）")
+    sp.add_argument("--token", default="", help="集群令牌；不填则取 KB_CLUSTER_TOKEN")
     sp.set_defaults(func=cmd_doctor)
 
     sp = sub.add_parser("status", help="查看集群节点")
     sp.add_argument("--seed", default="", help="种子节点 IP（默认取 集群状态.json 里记录的）")
+    sp.add_argument("--token", default="", help="集群令牌；不填则取 KB_CLUSTER_TOKEN")
     sp.set_defaults(func=cmd_status)
 
     sp = sub.add_parser("middleware", help="查看/启动 A 上的 Redis（集群状态存储）")

@@ -17,6 +17,8 @@
 
 仅依赖标准库 + 项目内模块。
 """
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
 from 公共 import store
 from 公共.db_config import get_conn
 from 公共 import platform_state
@@ -26,6 +28,8 @@ from 售后.returns import get_returns_by_user, list_arbitrations
 # 平台与商家对话时，商家侧看到的「顾客ID」
 PLATFORM_USER_ID = "platform"
 PLATFORM_USER_NAME = "平台管理员"
+
+_CENT = Decimal("0.01")
 
 # 基础查询
 def _safe(sql, params=None):
@@ -50,9 +54,12 @@ def _all_orders():
     )
 
 def _amount(order):
+    """订单金额 = 单价 × 数量，用 Decimal 计算后四舍五入到分，避免浮点误差。"""
     try:
-        return float(order.get("price") or 0) * int(order.get("quantity") or 0)
-    except (TypeError, ValueError):
+        price = Decimal(str(order.get("price") or 0))
+        qty = int(order.get("quantity") or 0)
+        return float((price * qty).quantize(_CENT, rounding=ROUND_HALF_UP))
+    except (TypeError, ValueError, InvalidOperation):
         return 0.0
 
 def _all_products():
@@ -182,12 +189,17 @@ def list_merchants():
                 break
 
     result = []
+    # 会话只在循环外全量读一次，按 merchant_id 建索引后再查（避免 O(商家×会话) 重复读 Mongo）
+    convs_by_mid = {}
+    for c in store.list_conversations():
+        convs_by_mid.setdefault(str(c.get("merchant_id") or "platform"), []).append(c)
     for m in _merchant_rows():
         mid = str(m.get("id"))
         st = platform_state.merchant_state(mid)
         own_products = [p for p in products if str(p.get("owner_id") or "") == mid]
         s = sales.get(mid) or {}
         rs = review_stat.get(mid) or {"count": 0, "sum": 0}
+        balance = platform_state.get_balance(mid)
         result.append({
             "id": mid,
             "username": m.get("username") or "",
@@ -198,9 +210,9 @@ def list_merchants():
             "muted": st["muted"],
             "muted_until": st.get("muted_until") or "",
             "mute_remaining_days": st.get("mute_remaining_days") or 0,
-            "balance": platform_state.get_balance(mid)["balance"],
-            "total_revenue": platform_state.get_balance(mid)["total_revenue"],
-            "total_fine": platform_state.get_balance(mid)["total_fine"],
+            "balance": balance["balance"],
+            "total_revenue": balance["total_revenue"],
+            "total_fine": balance["total_fine"],
             "product_count": len(own_products),
             "offline_count": sum(
                 1 for p in own_products if platform_state.is_product_offline(p.get("id"))
@@ -213,8 +225,7 @@ def list_merchants():
             "review_count": rs["count"],
             "review_avg": round(rs["sum"] / rs["count"], 1) if rs["count"] else 0,
             "needs_human": sum(
-                1 for c in store.list_conversations(merchant_id=mid, include_platform=False)
-                if c.get("needs_human")
+                1 for c in (convs_by_mid.get(mid) or []) if c.get("needs_human")
             ),
         })
     result.sort(key=lambda x: x["sales_amount"], reverse=True)
@@ -308,11 +319,16 @@ def list_users():
     for o in orders:
         by_uid.setdefault(str(o.get("user_id") or ""), []).append(o)
 
+    # 会话只在循环外全量读一次，按 user_id 建索引后再查（避免 O(用户×会话×消息)）
+    convs_by_uid = {}
+    for c in store.list_conversations():
+        convs_by_uid.setdefault(str(c.get("user_id") or ""), []).append(c)
+
     result = []
     for u in _user_rows():
         uid = str(u.get("id"))
         s = stats.get(uid) or {"order_count": 0, "quantity": 0, "amount": 0.0}
-        convs = [c for c in store.list_conversations() if str(c.get("user_id")) == uid]
+        convs = convs_by_uid.get(uid) or []
         result.append({
             "id": uid,
             "name": u.get("name") or "",

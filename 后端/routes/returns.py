@@ -91,9 +91,16 @@ def api_return_arbitrate(return_id):
 
 @bp.get("/returns/<return_id>")
 def api_get_return(return_id):
+    # 售后单里有顾客姓名 / 地址 / 理由，必须校验归属：只认令牌身份，不认 query 里的 id
+    user = resolve_user(None)
+    if user is None:
+        return jsonify({"ok": False, "error": "请先登录后再查看退换货单"}), 401
+
     found, row = get_return(return_id)
     if not found:
         return jsonify({"message": "未查询到该退换货单"}), 404
+    if not user.get("is_admin") and str(row.get("user_id")) != user["id"]:
+        return jsonify({"ok": False, "error": "无权查看他人的退换货单"}), 403
     return jsonify({"ok": True, "return": row})
 
 
@@ -106,6 +113,10 @@ def api_refund_ledger():
     })
     if user is None or not user.get("is_admin"):
         return jsonify({"ok": False, "error": "需要管理员权限"}), 403
-    rows = get_refund_ledger(limit=int(request.args.get("limit") or 200))
+    try:
+        limit = int(request.args.get("limit") or 200)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "参数不合法"}), 400
+    rows = get_refund_ledger(limit=max(1, min(limit, 1000)))
     total = sum(float(r.get("amount") or 0) for r in rows)
     return jsonify({"ok": True, "ledger": rows, "total_amount": round(total, 2)})

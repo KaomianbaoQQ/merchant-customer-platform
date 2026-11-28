@@ -271,14 +271,15 @@ def adjust_stock(sku_id, delta, reason=None):
                 )
             else:
                 dec = -delta
+                # 扣减必须避开未支付订单的预占：可售 = stock - locked
                 cur.execute(
                     "UPDATE `sku_stock` SET stock=stock-%s, version=version+1 "
-                    "WHERE sku_id=%s AND stock>=%s",
+                    "WHERE sku_id=%s AND stock-locked>=%s",
                     (dec, sku_id, dec),
                 )
                 if cur.rowcount != 1:
                     conn.rollback()
-                    return False, "库存不足，无法扣减（已考虑预占数量）"
+                    return False, "库存不足（含未支付预占），无法扣减"
         conn.commit()
         return True, (f"已补货 {delta} 件" if delta > 0 else f"已扣减 {-delta} 件")
     except Exception as e:

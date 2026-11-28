@@ -4,7 +4,7 @@
     bootstrap()    启动前自检并建表（含 cs.audit_log 操作留痕表）
     run_server()   启动 HTTP 服务 + 库存预占超时清理线程
 """
-from flask import Flask
+from flask import Flask, jsonify, request
 
 from 售后.order import ensure_tables
 from 售后.address import ensure_address_table
@@ -19,6 +19,10 @@ from .routes import register_routes
 from .public_access import guard
 from . import access_control
 
+# 单次请求体上限（图片上传单张 8MB，留出多图与表单开销的余量）。
+# 不设置时 Flask 会把任意大小的请求体读进内存，一个 2GB 上传就能把进程打满。
+MAX_CONTENT_LENGTH = 32 * 1024 * 1024
+
 
 def cors_headers(resp):
     """统一的跨域响应头。"""
@@ -32,12 +36,18 @@ def create_app():
     """创建并配置 Flask 应用。"""
     app = Flask(__name__)
     app.json.ensure_ascii = False
+    app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
     app.after_request(cors_headers)
     app.before_request(guard)
     # 统一入口：强制登录 / 角色权限 / 次数限制 / 操作留痕
     # 放在 guard 之后；被公网白名单拦下的请求同样会被 after 钩子留痕
     app.before_request(access_control.before)
     app.after_request(access_control.after)
+
+    @app.errorhandler(413)
+    def too_large(_exc):
+        return jsonify({"ok": False, "error": "请求体过大（上限 32MB）"}), 413
+
     register_routes(app)
     return app
 

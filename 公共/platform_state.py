@@ -18,9 +18,11 @@
 import fcntl
 import json
 import os
+import shutil
 import threading
 import time
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MERCHANT_DIR = os.path.join(ROOT_DIR, "商户界面")
@@ -43,15 +45,40 @@ def _locked():
             fcntl.flock(handle, fcntl.LOCK_UN)
             handle.close()
 
+_CENT = Decimal("0.01")
+
+def _dec(x):
+    """把金额转成 Decimal，避免浮点累加误差（非法值会抛出 InvalidOperation）。"""
+    return Decimal(str(x if x not in (None, "") else 0))
+
+def _money(x):
+    """金额四舍五入到分（两位小数）；非法值按 0 处理。"""
+    try:
+        return _dec(x).quantize(_CENT, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal("0.00")
+
+def _backup_corrupt(path):
+    """把读坏的文件先另存一份，避免随后的 _save 把它彻底覆盖（数据丢失）。"""
+    try:
+        shutil.copy2(path, path + ".corrupt." + time.strftime("%Y%m%d%H%M%S"))
+    except Exception:
+        pass
+
 def _load():
     if not os.path.exists(STATE_FILE):
         return json.loads(json.dumps(DEFAULT))
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
+    except Exception as e:
+        # 文件存在但解析失败：先留备份再按空状态处理，不能静默被 _save 覆盖
+        _backup_corrupt(STATE_FILE)
+        print(f"⚠️ 平台状态文件解析失败（{e}），已备份为 .corrupt.*，本次按空状态处理：{STATE_FILE}")
         return json.loads(json.dumps(DEFAULT))
     if not isinstance(data, dict):
+        _backup_corrupt(STATE_FILE)
+        print(f"⚠️ 平台状态文件结构异常（不是对象），已备份为 .corrupt.*，本次按空状态处理：{STATE_FILE}")
         return json.loads(json.dumps(DEFAULT))
     for key in ("merchants", "products"):
         if not isinstance(data.get(key), dict):
@@ -175,41 +202,50 @@ def set_merchant_muted(merchant_id, days):
 def add_fine(merchant_id, merchant_name, amount, reason):
     """给商家记一笔罚款，并从余额中扣出。返回 (是否成功, 提示, 罚款记录)。"""
     try:
-        amount = float(amount)
-    except (TypeError, ValueError):
+        amt = _dec(amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
         return False, "罚款金额必须是数字", None
-    if amount <= 0:
+    if amt <= 0:
         return False, "罚款金额必须大于 0", None
     reason = str(reason or "").strip()
     if not reason:
         return False, "请填写罚款原因", None
 
+    mid = str(merchant_id or "").strip()
     entry = {
-        "merchant_id": str(merchant_id or "").strip(),
+        "merchant_id": mid,
         "merchant_name": str(merchant_name or "").strip(),
-        "amount": round(amount, 2),
+        "amount": float(amt),
         "reason": reason,
         "time": _now(),
     }
+    # 罚款记录、余额扣出、流水在同一次加锁内完成并只落盘一次，避免中途失败只罚不扣
     with _locked():
         data = _load()
         data["fines"].append(entry)
+        item = _balance_item(data, mid)
+        item["balance"] = float((_dec(item["balance"]) - amt).quantize(_CENT, rounding=ROUND_HALF_UP))
+        item["total_fine"] = float((_dec(item["total_fine"]) + amt).quantize(_CENT, rounding=ROUND_HALF_UP))
+        data["ledger"].append({
+            "merchant_id": mid,
+            "type": "fine",
+            "amount": float(amt),
+            "ref": "",
+            "note": reason,
+            "time": _now(),
+        })
         _save(data)
-    # 罚款从余额扣出（与 fines 解耦，余额可单独查询）
-    deduct_fine(merchant_id, round(amount, 2), reason)
     return True, f"已对「{entry['merchant_name'] or entry['merchant_id']}」罚款 {entry['amount']} 元（已从余额扣出）", entry
 
 # 余额：入账（订单完成）/ 扣出（罚款）/ 流水
 def _balance_item(data, mid):
     item = data["balances"].get(mid)
     if not isinstance(item, dict):
-        item = {"balance": 0.0, "total_revenue": 0.0, "total_fine": 0.0}
+        item = {}
         data["balances"][mid] = item
+    # 一律按「分」归一成两位小数的 float 落盘，兼容前端与人工阅读
     for k in ("balance", "total_revenue", "total_fine"):
-        try:
-            item[k] = float(item.get(k) or 0)
-        except (TypeError, ValueError):
-            item[k] = 0.0
+        item[k] = float(_money(item.get(k)))
     return item
 
 def get_balance(merchant_id):
@@ -218,29 +254,26 @@ def get_balance(merchant_id):
     data = _load()
     item = _balance_item(data, mid)
     return {
-        "balance": round(item["balance"], 2),
-        "total_revenue": round(item["total_revenue"], 2),
-        "total_fine": round(item["total_fine"], 2),
+        "balance": float(_money(item["balance"])),
+        "total_revenue": float(_money(item["total_revenue"])),
+        "total_fine": float(_money(item["total_fine"])),
     }
 
 def credit_revenue(merchant_id, amount, ref="", note=""):
     """订单完成入账：增加余额与累计入账，并写一笔流水。返回最新余额 dict。"""
-    try:
-        amount = float(amount)
-    except (TypeError, ValueError):
-        return get_balance(merchant_id)
-    if amount <= 0:
+    amt = _money(amount)
+    if amt <= 0:
         return get_balance(merchant_id)
     mid = str(merchant_id or "").strip()
     with _locked():
         data = _load()
         item = _balance_item(data, mid)
-        item["balance"] = round(item["balance"] + amount, 2)
-        item["total_revenue"] = round(item["total_revenue"] + amount, 2)
+        item["balance"] = float((_dec(item["balance"]) + amt).quantize(_CENT, rounding=ROUND_HALF_UP))
+        item["total_revenue"] = float((_dec(item["total_revenue"]) + amt).quantize(_CENT, rounding=ROUND_HALF_UP))
         data["ledger"].append({
             "merchant_id": mid,
             "type": "revenue",
-            "amount": round(amount, 2),
+            "amount": float(amt),
             "ref": str(ref or "").strip(),
             "note": str(note or "").strip(),
             "time": _now(),
@@ -250,22 +283,19 @@ def credit_revenue(merchant_id, amount, ref="", note=""):
 
 def deduct_fine(merchant_id, amount, reason=""):
     """罚款扣出：减少余额与增加累计罚款，并写一笔流水。返回最新余额 dict。"""
-    try:
-        amount = float(amount)
-    except (TypeError, ValueError):
-        return get_balance(merchant_id)
-    if amount <= 0:
+    amt = _money(amount)
+    if amt <= 0:
         return get_balance(merchant_id)
     mid = str(merchant_id or "").strip()
     with _locked():
         data = _load()
         item = _balance_item(data, mid)
-        item["balance"] = round(item["balance"] - amount, 2)
-        item["total_fine"] = round(item["total_fine"] + amount, 2)
+        item["balance"] = float((_dec(item["balance"]) - amt).quantize(_CENT, rounding=ROUND_HALF_UP))
+        item["total_fine"] = float((_dec(item["total_fine"]) + amt).quantize(_CENT, rounding=ROUND_HALF_UP))
         data["ledger"].append({
             "merchant_id": mid,
             "type": "fine",
-            "amount": round(amount, 2),
+            "amount": float(amt),
             "ref": "",
             "note": str(reason or "").strip(),
             "time": _now(),

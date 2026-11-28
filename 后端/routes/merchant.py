@@ -29,13 +29,11 @@ from 智能分析 import 购买预测 as predict_mod
 bp = Blueprint("merchant_admin", __name__, url_prefix="/api/merchant")
 
 def _token_from_request():
+    """令牌只从请求头读取（URL / 请求体里的令牌会进日志与历史，已不支持）。"""
     auth = request.headers.get("Authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return (request.headers.get("X-Merchant-Token")
-            or request.args.get("token")
-            or (request.get_json(silent=True) or {}).get("token")
-            or "")
+    return (request.headers.get("X-Merchant-Token") or "").strip()
 
 def current_merchant():
     return get_merchant_by_token(_token_from_request())
@@ -497,10 +495,21 @@ def api_merchant_knowledge():
     本地记录 product_id→document_id 映射，供后续更新 / 删除定位对应文档。
     请求体示例：{"action": "create|update|delete", "product": {...}}
     """
+    m, err = require_merchant()
+    if err:
+        return err
     body = request.get_json(silent=True) or {}
-    action = body.get("action")
+    action = str(body.get("action") or "").strip().lower()
     product = body.get("product") or {}
-    result = async_sync_knowledge(action, product)
+    pid = str(product.get("id") or "").strip()
+    if action not in ("create", "update", "delete") or not pid:
+        return jsonify({"ok": False, "error": "缺少 action 或商品 id"}), 400
+    # 只能用自己店铺的商品：以服务端商品归属为准，不信任请求体
+    stored = store.get_product(pid, include_offline=True)
+    if not stored or str(stored.get("owner_id") or "") != str(m["id"]):
+        return jsonify({"ok": False, "error": "商品不存在或无权操作"}), 403
+    # 同步内容也取服务端记录，避免伪造商品信息 / 商家元数据
+    result = async_sync_knowledge(action, stored)
     return jsonify(result)
 
 # 智能分析（顾客洞察 / 商品购买可能性）

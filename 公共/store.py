@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -59,13 +60,23 @@ def _locked():
             fcntl.flock(handle, fcntl.LOCK_UN)
             handle.close()
 
+def _backup_corrupt(path):
+    """把读坏的文件先另存一份，避免随后的 _save 把它彻底覆盖（数据丢失）。"""
+    try:
+        shutil.copy2(path, path + ".corrupt." + time.strftime("%Y%m%d%H%M%S"))
+    except Exception:
+        pass
+
 def _load(path, default):
     if not os.path.exists(path):
         return default
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except Exception as e:
+        # 文件存在但解析失败：先留备份再返回默认值，不能让随后的 _save 静默清空数据
+        _backup_corrupt(path)
+        print(f"⚠️ 数据文件解析失败（{e}），已备份为 .corrupt.*，本次按空数据处理：{path}")
         return default
 
 def _save(path, data):
@@ -238,21 +249,82 @@ def list_categories():
             cats.append(tag)
     return cats
 
+# 浏览量进程内缓冲：避免每次浏览都整份 JSON 读写 + 跨进程文件锁。
+# 浏览量允许少量丢失（进程退出时未落盘的增量会丢），商品数据不受影响。
+_VIEW_BUFFER = {}          # {pid: 未落盘增量}
+_VIEW_BASE = {}            # {pid: 已落盘的浏览量基数，避免每次浏览都读文件}
+_VIEW_LOCK = threading.Lock()
+_VIEW_FLUSH_COUNT = 50     # 累计未落盘次数达到 50 次即落盘
+_VIEW_FLUSH_SECONDS = 60   # 距上次落盘超过 60 秒也落盘
+_view_pending = 0
+_view_flushed_at = time.time()
+
+def _read_views(pid):
+    """只读文件取某个商品当前浏览量；商品不存在返回 None。"""
+    data = _load(DATA_FILE, [])
+    if not isinstance(data, list):
+        return None
+    for p in data:
+        if isinstance(p, dict) and str(p.get("id")) == pid:
+            return _to_int(p.get("views"))
+    return None
+
+def _flush_views():
+    """把缓冲区里的浏览量增量合并进 products.json（调用方需持有 _VIEW_LOCK）。"""
+    global _view_pending, _view_flushed_at
+    deltas = dict(_VIEW_BUFFER)
+    _VIEW_BUFFER.clear()
+    _view_pending = 0
+    _view_flushed_at = time.time()
+    if not deltas:
+        return
+    try:
+        with _locked():
+            # 锁内重新 load 后只改 views 字段，绝不拿内存快照整体覆盖
+            data = _load(DATA_FILE, [])
+            if not isinstance(data, list):
+                return
+            changed = False
+            for p in data:
+                if not isinstance(p, dict):
+                    continue
+                pid = str(p.get("id") or "")
+                add = deltas.get(pid) or 0
+                if not add:
+                    continue
+                p["views"] = _to_int(p.get("views")) + add
+                _VIEW_BASE[pid] = p["views"]
+                changed = True
+            if changed:
+                _save(DATA_FILE, data)
+    except Exception as e:
+        print(f"⚠️ 浏览量落盘失败（增量已丢弃，不影响商品数据）：{e}")
+
 def increment_views(pid):
-    """商品浏览量 +1，返回新的浏览量；商品不存在返回 None。"""
+    """商品浏览量 +1，返回新的浏览量；商品不存在返回 None。
+
+    进程内先累加（返回值已算上缓冲），累计 50 次或距上次落盘超过 60 秒才落盘。
+    """
+    global _view_pending
     pid = str(pid or "")
     if not pid:
         return None
-    with _locked():
-        data = _load(DATA_FILE, [])
-        if not isinstance(data, list):
-            return None
-        for p in data:
-            if str(p.get("id")) == pid:
-                p["views"] = _to_int(p.get("views")) + 1
-                _save(DATA_FILE, data)
-                return p["views"]
-    return None
+    with _VIEW_LOCK:
+        base = _VIEW_BASE.get(pid)
+        if base is None:
+            # 首次浏览该商品：读一次文件确认存在并取基线
+            base = _read_views(pid)
+            if base is None:
+                return None
+            _VIEW_BASE[pid] = base
+        _VIEW_BUFFER[pid] = _VIEW_BUFFER.get(pid, 0) + 1
+        _view_pending += 1
+        views = base + _VIEW_BUFFER[pid]
+        if (_view_pending >= _VIEW_FLUSH_COUNT
+                or (time.time() - _view_flushed_at) >= _VIEW_FLUSH_SECONDS):
+            _flush_views()
+            views = _VIEW_BASE.get(pid, views)
+    return views
 
 def resolve_image(filename):
     """返回图片的绝对路径；找不到返回 None。"""

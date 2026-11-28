@@ -22,6 +22,9 @@ def api_after_sales():
 
     ensure_chat_table()
     session_id = str(data.get("session_id") or "").strip() or new_session_id(user["id"])
+    # 会话号形如「顾客id-时间戳」：不允许借别人的会话号读写他人记录（管理员放行）
+    if not _session_owned(session_id, user):
+        return jsonify({"ok": False, "error": "无权访问他人的售后会话"}), 403
     save_message(session_id, user["id"], user["name"], "user", message, images=images)
 
     result = handle_after_sales(user, message, session_id=session_id)
@@ -41,6 +44,9 @@ def api_after_sales_history():
     session_id = str(request.args.get("session_id") or "").strip()
     if not session_id:
         return jsonify({"ok": True, "messages": [], "session_id": None})
+    # 会话号可被枚举：必须以「顾客id-」开头，否则拒绝（管理员放行）
+    if not _session_owned(session_id, user):
+        return jsonify({"ok": False, "error": "无权访问他人的售后会话"}), 403
 
     mark_session_read(session_id)
     rows = get_recent_messages(session_id, limit=50)
@@ -63,3 +69,9 @@ def data_from_query(args):
         "id": args.get("user_id"),
         "name": args.get("user_name"),
     }
+
+def _session_owned(session_id, user):
+    """售后会话归属校验：会话号必须以「顾客 id-」开头，管理员放行。"""
+    if user.get("is_admin"):
+        return True
+    return str(session_id).startswith(f"{user['id']}-")

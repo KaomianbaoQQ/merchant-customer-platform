@@ -15,8 +15,9 @@ import secrets
 from 公共.db_config import get_conn
 
 USERNAME_RE = re.compile(r"^[0-9A-Za-z_\u4e00-\u9fa5]{3,32}$")
-# 密码规则：仅允许字母与数字，至少 6 位，不允许特殊字符
-PASSWORD_RE = re.compile(r"^[A-Za-z0-9]{6,}$")
+# 密码规则：6-64 位，允许字母、数字与常见特殊字符（含空格以外的可打印 ASCII）。
+# 早先只允许字母数字，等于拒绝用户使用更强的口令，已放开；登录校验不受影响。
+PASSWORD_RE = re.compile(r"^[\x21-\x7e\u4e00-\u9fa5]{6,64}$")
 
 
 def validate_password(password, password2=None):
@@ -28,7 +29,8 @@ def validate_password(password, password2=None):
     if not password:
         return False, "请填写密码"
     if not PASSWORD_RE.match(password):
-        return False, "密码至少 6 位，且只能包含字母和数字（不允许特殊字符）"
+        return False, ("密码需为 6-64 位，可使用字母、数字与常见符号"
+                       "（不能包含空格等控制字符）")
     if password2 is not None and str(password2) != password:
         return False, "两次输入的密码不一致"
     return True, ""
@@ -58,25 +60,58 @@ _SALT = "testmall$"
 # 必须继续认，否则会集体提示「密码错误」。
 _LEGACY_SALTS = ("kaomianbao$",)
 
+# 口令哈希格式：pbkdf2_sha256$<迭代次数>$<每用户盐>$<hex 摘要>
+# 旧数据是「全局固定盐 + 单轮 SHA-256」，安全性不足；登录成功时自动升级成新格式。
+_PBKDF2_PREFIX = "pbkdf2_sha256"
+_PBKDF2_ROUNDS = 200_000
+_PBKDF2_SALT_BYTES = 12
 
-def _hash_password(password, salt=_SALT):
-    # 演示用途：加盐 SHA-256；生产建议换成 bcrypt / argon2
+
+def _legacy_hash(password, salt):
+    """旧格式：全局固定盐 + 单轮 SHA-256（只用于校验历史数据）。"""
     return hashlib.sha256((salt + str(password)).encode("utf-8")).hexdigest()
+
+
+def _hash_password(password, salt=None):
+    """生成口令哈希：PBKDF2-HMAC-SHA256 + 每用户随机盐。
+
+    salt 参数仅为兼容旧调用点保留；传了就按旧格式算（内部只用于迁移校验）。
+    """
+    if salt:
+        return _legacy_hash(password, salt)
+    user_salt = secrets.token_hex(_PBKDF2_SALT_BYTES)
+    digest = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"),
+                                 user_salt.encode("utf-8"), _PBKDF2_ROUNDS)
+    return f"{_PBKDF2_PREFIX}${_PBKDF2_ROUNDS}${user_salt}${digest.hex()}"
+
+
+def _verify_pbkdf2(password, stored):
+    try:
+        prefix, rounds, user_salt, expected = stored.split("$", 3)
+        if prefix != _PBKDF2_PREFIX:
+            return False
+        digest = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"),
+                                     user_salt.encode("utf-8"), int(rounds))
+        return hmac.compare_digest(digest.hex(), expected)
+    except (ValueError, TypeError):
+        return False
 
 
 def password_matches(password, stored):
     """校验明文密码与已存哈希是否匹配，兼容历史盐值。
 
-    返回 (是否匹配, 是否需要升级)。需要升级表示这条哈希是旧盐算的：
-    哈希不可逆，只能等用户这次登录成功后用新盐重算并写回。
+    返回 (是否匹配, 是否需要升级)。需要升级表示这条哈希是旧格式算的：
+    哈希不可逆，只能等用户这次登录成功后重算并写回。
     """
     stored = str(stored or "")
     if not stored or not password:
         return False, False
-    if hmac.compare_digest(stored, _hash_password(password)):
-        return True, False
+    if stored.startswith(_PBKDF2_PREFIX + "$"):
+        return _verify_pbkdf2(password, stored), False
+    if hmac.compare_digest(stored, _legacy_hash(password, _SALT)):
+        return True, True
     for salt in _LEGACY_SALTS:
-        if hmac.compare_digest(stored, _hash_password(password, salt)):
+        if hmac.compare_digest(stored, _legacy_hash(password, salt)):
             return True, True
     return False, False
 

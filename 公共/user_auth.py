@@ -28,7 +28,9 @@ _CFG_PATH = os.path.join(_ROOT, "config.json")
 
 _lock = threading.Lock()
 _secret_cache = None
-_revoked = set()
+# 已吊销令牌：token -> 过期时间戳。只保留到该令牌自然过期为止，
+# 不能整表 clear（旧实现超过 5000 条清空，会让已登出的令牌重新生效）。
+_revoked = {}
 
 
 def _read_cfg():
@@ -120,7 +122,7 @@ def verify_customer_token(token):
     if time.time() - float(payload.get("iat") or 0) > TOKEN_TTL:
         return None
     with _lock:
-        if token in _revoked:
+        if _revoked.get(token, 0) > time.time():
             return None
 
     try:
@@ -140,13 +142,19 @@ def verify_customer_token(token):
 
 
 def revoke_customer_token(token):
-    """退出登录：把令牌记入内存黑名单（客户端同时会丢掉它）。"""
+    """退出登录：把令牌记入内存黑名单（客户端同时会丢掉它）。
+
+    黑名单条目只保留到令牌本身过期（TOKEN_TTL），到点即清理，
+    因此不会因为条目过多而整体清空。
+    """
     token = str(token or "").strip()
     if not token:
         return False
+    now = time.time()
     with _lock:
-        _revoked.add(token)
+        _revoked[token] = now + TOKEN_TTL
         if len(_revoked) > 5000:
-            _revoked.clear()
-            _revoked.add(token)
+            for key, expire_at in list(_revoked.items()):
+                if expire_at <= now:
+                    _revoked.pop(key, None)
     return True

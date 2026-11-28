@@ -61,8 +61,8 @@
   <div class="warn" id="warn"></div>
 
   <footer>
-    平台管理员默认账号：admin　密码：12345<br />
-    双击项目根目录的「启动.command」即可一键启动后端并打开本页
+    首次启动请用本地配置文件中的管理员账号<br />
+    双击项目根目录的「一键启动全部.command」即可一键启动后端并打开本页
   </footer>
 
 <script>
@@ -71,7 +71,8 @@ const BASE = (function(){
   if (location.protocol !== 'file:') return '';
   try {
     const q = new URLSearchParams(location.search).get('api');
-    if (q) return q.replace(/\/+$/, '');
+    // 只接受 http/https 绝对地址：?api=javascript:... 会被当成可执行链接
+    if (q && /^https?:\/\//i.test(q)) return q.replace(/\/+$/, '');
   } catch (e) {}
   return 'http://127.0.0.1:8000';
 })();
@@ -91,8 +92,9 @@ if (location.protocol === 'file:') {
     .then(function(r){ if (!r.ok) throw new Error(); })
     .catch(function(){
       const w = document.getElementById('warn');
-      w.innerHTML = '⚠️ 连不上后端服务（' + BASE + '）。请先双击项目根目录的「启动.command」启动后端，再点上面的卡片；' +
-                    '若后端跑在别的端口，用 <code>入口.html?api=http://127.0.0.1:端口</code> 打开。';
+      // BASE 来自 ?api= 参数，属外部可控输入：用 textContent 输出，避免反射型 XSS
+      w.textContent = '⚠️ 连不上后端服务（' + BASE + '）。请先双击项目根目录的「一键启动全部.command」启动后端，再点上面的卡片；'
+                    + '若后端跑在别的端口，用 入口.html?api=http://127.0.0.1:端口 打开。';
       w.classList.add('show');
     });
 }

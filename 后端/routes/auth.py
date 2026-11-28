@@ -7,7 +7,7 @@ from flask import Blueprint, jsonify, request
 
 from 公共.user_auth import issue_customer_token, revoke_customer_token
 from 售后.user import (
-    verify_user_by_name, register_user, change_password, reset_password_by_name,
+    verify_user_by_name, register_user, change_password,
     verify_user_by_email_code, reset_password_by_email_code, get_user_by_email,
     email_bound_to_other, bind_email, ensure_user_email_column,
     find_account_by_email_code,
@@ -17,10 +17,9 @@ bp = Blueprint("auth", __name__, url_prefix="/api")
 
 
 def _client_ip():
-    fwd = request.headers.get("X-Forwarded-For") or ""
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.remote_addr or ""
+    """真实来访 IP：与全站准入控制保持同一口径（只信 Cloudflare 边缘头）。"""
+    from ..public_access import client_ip
+    return client_ip()
 
 
 @bp.post("/email/send-code")
@@ -141,18 +140,26 @@ def api_logout():
 
 @bp.post("/change-password")
 def api_change_password():
-    """顾客修改 / 重置密码。
+    """顾客修改密码（**必须已登录**）。
 
     两种方式二选一：
       · 常规：传 `old_password` + `new_password` + `password2`；
-      · 忘记原密码：不传 `old_password`，改传 `sex` / `address` 等资料核对
-        （账号里有什么资料就校验什么，没有的跳过）。
+      · 顺手改：不传 `old_password`，改传 `sex` / `address` 等资料核对
+        （已登录用户才允许，且账号里有什么资料就校验什么）。
+
+    身份只认令牌：请求体里的 user_id / user_name 一律忽略，避免未登录时
+    凭「姓名 + 性别」接管他人账号（该弱通道此前确实可被匿名调用）。
+    未登录且忘记密码，请走 /api/reset-password（邮箱验证码）。
     """
+    from ..common import resolve_user
     data = request.get_json(silent=True) or {}
-    user = data.get("user") or {}
+    user = resolve_user(data.get("user"))
+    if user is None:
+        return jsonify({"ok": False, "error": "请先登录后再修改密码"}), 401
+
     ok, msg = change_password(
-        user_id=user.get("id") or data.get("user_id"),
-        user_name=user.get("name") or data.get("user_name"),
+        user_id=user["id"],
+        user_name=user["name"],
         new_password=data.get("new_password"),
         password2=data.get("password2"),
         old_password=data.get("old_password"),

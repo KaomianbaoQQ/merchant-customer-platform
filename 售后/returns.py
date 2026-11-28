@@ -32,6 +32,7 @@
 import threading
 import uuid
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 from 公共.db_config import get_conn
 from 物流.waybill import generate_7digit, load_default_delay
@@ -49,6 +50,7 @@ from .order import (
 
 RETURN_TABLE = "`return_order`"
 CARRIER = "测试商城速运"
+_CENT = Decimal("0.01")   # 金额统一按分四舍五入，避免 float 累加误差
 
 TYPE_TEXTS = {"return": "退货", "exchange": "换货", "refund": "退款"}
 VALID_TYPES = tuple(TYPE_TEXTS.keys())
@@ -85,6 +87,24 @@ RETURN_WAIT_RESHIP = ("shipping", "received")
 RETURN_TERMINAL = ("done", "rejected", "arbitrating")
 # 进行中的退货 / 换货申请：还没走完，允许用户改主意换类型（换货 ↔ 退货）
 RETURN_ACTIVE = ("requested", "pending", "approved", "shipping")
+
+# 售后状态机：key 为当前状态，value 为允许流转到的状态集合。
+# 退款：requested → returning → delivering → received → refunded（也可直接同意 / 拒绝 / 取消）；
+# refunded / done / cancelled 为终态，不再允许流转。
+REFUND_TRANSITIONS = {
+    "requested": {"approved", "rejected", "returning", "refunded", "cancelled", "arbitrating"},
+    "approved": {"returning", "refunded"},
+    "returning": {"delivering", "received", "refunded"},
+    # exposing_refund_status 的既有链路是 requested→returning→delivering→received→refunded，
+    # delivering 必须能往 received 走，否则正常退款链路会被状态机拦住
+    "delivering": {"received", "refunded"},
+    "received": {"refunded"},
+    "rejected": {"arbitrating"},
+    "arbitrating": {"refunded", "rejected"},
+    "refunded": set(),
+    "done": set(),
+    "cancelled": set(),
+}
 
 # 时间窗（分钟）：签收后允许退/换货的时间窗口；未签收不受限制
 RETURN_WINDOW_MINUTES = 5      # 退货：实际签收后 5 分钟内（以 delivered_at 为起点）
@@ -137,7 +157,7 @@ CREATE TABLE IF NOT EXISTS `refund_ledger` (
     `remark`        VARCHAR(255) DEFAULT NULL                 COMMENT '备注',
     `create_time`   DATETIME     DEFAULT CURRENT_TIMESTAMP     COMMENT '记账时间',
     PRIMARY KEY (`id`),
-    KEY `idx_return` (`return_id`),
+    UNIQUE KEY `uq_return` (`return_id`),
     KEY `idx_order` (`order_id`),
     KEY `idx_user` (`user_id`),
     KEY `idx_owner` (`owner_id`)
@@ -151,6 +171,39 @@ def _column_exists(cur, table_name, column_name):
         (table_name, column_name),
     )
     return cur.fetchone() is not None
+
+def _ensure_ledger_unique_return(cur):
+    """保证 refund_ledger.return_id 上有唯一键 uq_return（同一售后单只记一笔退款）。
+
+    老表建的是普通索引 idx_return，同时历史并发写入可能已产生重复流水：
+    先按 return_id 去重（保留最小 id），再删普通索引、加唯一键。
+    迁移属于 DDL，失败只打印不阻断（售后主流程不能因为没有唯一键就跑不了）。
+    """
+    try:
+        cur.execute(
+            "SELECT INDEX_NAME, NON_UNIQUE FROM information_schema.STATISTICS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='refund_ledger' "
+            "AND COLUMN_NAME='return_id'"
+        )
+        idx = {}
+        for r in cur.fetchall() or []:
+            idx[str(r.get("INDEX_NAME"))] = int(r.get("NON_UNIQUE") or 0)
+        has_unique = ("uq_return" in idx and idx["uq_return"] == 0)
+        if has_unique and "idx_return" not in idx:
+            return
+        if not has_unique:
+            # 同一售后单只保留最小 id 的那条流水，其余重复记账删掉
+            cur.execute(
+                "DELETE l FROM `refund_ledger` l JOIN `refund_ledger` k "
+                "ON l.return_id = k.return_id AND l.id > k.id "
+                "WHERE l.return_id IS NOT NULL"
+            )
+        if "idx_return" in idx:
+            cur.execute("ALTER TABLE `refund_ledger` DROP INDEX `idx_return`")
+        if not has_unique:
+            cur.execute("ALTER TABLE `refund_ledger` ADD UNIQUE KEY `uq_return` (`return_id`)")
+    except Exception as e:
+        print(f"[returns] refund_ledger 唯一索引迁移失败（不影响售后流程）：{e}", flush=True)
 
 _ensure_done = False
 _ensure_lock = threading.Lock()
@@ -211,6 +264,8 @@ def _ensure_return_table_once():
                 )
             # 退款流水表（资金变动留痕）
             cur.execute(CREATE_REFUND_LEDGER_SQL)
+            # 幂等约束迁移：老表 return_id 是普通索引，先按 return_id 去重再加唯一键
+            _ensure_ledger_unique_return(cur)
             if not _column_exists(cur, "return_order", "images"):
                 cur.execute(
                     f"ALTER TABLE {RETURN_TABLE} "
@@ -300,77 +355,117 @@ def format_return_row(row):
 def record_refund_ledger(return_id, channel="原路退回(模拟)", remark=None):
     """售后单到达资金终态时记一笔退款流水（幂等：同一售后单只记一次）。
 
-    金额 = 原订单单价 × 本次退换数量（取自 cs.order）。
-    触发点：set_after_sale_status 中退款到「refunded/done」、退货/换货到「done」。
+    金额 = 原订单单价 × **本次售后单数量**（return_order.quantity，不按整单数量），
+    按 Decimal 分位四舍五入，避免 float 误差与「退 1 件却按 3 件记流水」。
+    记账前校验「该订单累计已退金额 + 本次金额 ≤ 订单实付（单价 × 整单数量）」，
+    并锁住订单行，防止并发退款把额度超发。
+    触发点：set_after_sale_status 中退款到「refunded/done」、未签收即时退货、
+    create_return 中未发货订单提交即完成的退款。
+    返回 (是否成功, 提示信息)。
     """
     rid = str(return_id or "").strip()
     if not rid:
-        return False
+        return False, "缺少售后单号"
     ok, _ = ensure_return_table()
     if not ok:
-        return False
+        return False, "退款流水表未就绪"
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT * FROM {RETURN_TABLE} WHERE id=%s", (rid,))
+            cur.execute(
+                f"SELECT id, order_id, user_id, user_name, owner_id, type, quantity "
+                f"FROM {RETURN_TABLE} WHERE id=%s",
+                (rid,),
+            )
             row = cur.fetchone()
             if not row:
-                return False
-            # 幂等：已记过则跳过
-            cur.execute("SELECT id FROM `refund_ledger` WHERE return_id=%s", (rid,))
-            if cur.fetchone():
-                return True
+                return False, "售后单不存在，无法记退款流水"
             rtype = str(row.get("type") or "return")
             order_id = str(row.get("order_id") or "")
-            # 取原订单金额与数量
-            amount = 0.0
-            restock_qty = 0
+            try:
+                qty = int(row.get("quantity") or 0)
+            except (TypeError, ValueError):
+                qty = 0
+            if qty <= 0:
+                return False, "售后单数量异常，无法记退款流水"
+
+            price = Decimal("0")
+            paid_total = Decimal("0")
             restock_sku = ""
+            restock_qty = 0
             if order_id:
+                # 锁订单行：额度判断与记账在同一把锁下完成，避免并发超退
                 cur.execute(
-                    "SELECT price, quantity, sku_id, pay_status FROM `order` WHERE id=%s",
+                    f"SELECT price, quantity, sku_id, pay_status FROM `order` "
+                    "WHERE id=%s FOR UPDATE",
                     (order_id,),
                 )
                 o = cur.fetchone()
                 if o:
                     try:
-                        price = float(o.get("price") or 0)
-                    except (TypeError, ValueError):
-                        price = 0.0
+                        price = Decimal(str(o.get("price") or 0))
+                    except (InvalidOperation, TypeError, ValueError):
+                        price = Decimal("0")
                     try:
-                        qty = int(o.get("quantity") or row.get("quantity") or 1)
+                        order_qty = int(o.get("quantity") or 0)
                     except (TypeError, ValueError):
-                        qty = 1
-                    amount = round(price * qty, 2)
+                        order_qty = 0
+                    paid_total = (price * order_qty).quantize(_CENT)
                     # 只有「已支付」的订单才真正扣减过实物库存，退款时才有货可回补；
                     # 未支付订单的预占在下单取消时已释放，不能再加一次，否则库存虚增。
                     if str(o.get("pay_status") or "") == "paid":
                         restock_sku = str(o.get("sku_id") or "")
-                        try:
-                            restock_qty = int(row.get("quantity") or 0) or qty
-                        except (TypeError, ValueError):
-                            restock_qty = qty
+                        restock_qty = qty
+
+            amount = (price * qty).quantize(_CENT)
+
+            # 累计退款额度：该订单已记流水总额 + 本次 ≤ 订单实付金额
+            if order_id and paid_total > 0:
+                cur.execute(
+                    "SELECT COALESCE(SUM(amount), 0) AS s FROM `refund_ledger` WHERE order_id=%s",
+                    (order_id,),
+                )
+                done = cur.fetchone() or {}
+                try:
+                    refunded_total = Decimal(str(done.get("s") or 0))
+                except (InvalidOperation, TypeError, ValueError):
+                    refunded_total = Decimal("0")
+                if refunded_total + amount > paid_total:
+                    conn.rollback()
+                    return False, "退款金额超过订单实付，已拒绝"
+
             ledger_id = "RF" + datetime.now().strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:8].upper()
+            # 幂等写入：return_id 上有唯一键 uq_return，重复执行不会多记一笔
             cur.execute(
                 "INSERT INTO `refund_ledger` "
                 "(id, return_id, order_id, user_id, user_name, owner_id, type, amount, channel, status, remark) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'done', %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'done', %s) "
+                "ON DUPLICATE KEY UPDATE id=id",
                 (ledger_id, rid, order_id or None,
                  str(row.get("user_id") or ""), str(row.get("user_name") or ""),
-                 str(row.get("owner_id") or ""), rtype, amount, channel,
+                 str(row.get("owner_id") or ""), rtype, float(amount), channel,
                  remark or f"{TYPE_TEXTS.get(rtype, '售后')}完成退款"),
             )
+            inserted = (cur.rowcount == 1)
         conn.commit()
-        if restock_sku and restock_qty > 0:
+
+        if inserted and restock_sku and restock_qty > 0:
+            # 只有「本次真的新记了一笔流水」才回补库存：重放同一售后单时流水已被唯一键挡掉，
+            # 若再 restock 一次会让库存虚增。
             try:
                 from 公共 import inventory
-                inventory.restock(restock_sku, restock_qty, reason=f"售后退款回补({rid})")
-            except Exception:
-                pass
-        return True
-    except Exception:
+                ok_r, msg_r = inventory.restock(restock_sku, restock_qty, reason=f"售后退款回补({rid})")
+                if not ok_r:
+                    print(f"[returns] 退款回补库存失败 return={rid}: {msg_r}", flush=True)
+            except Exception as e:
+                print(f"[returns] 退款回补库存异常 return={rid}: {e}", flush=True)
+        if not inserted:
+            return True, "退款流水已存在，未重复记账"
+        return True, f"已记退款流水 {amount} 元"
+    except Exception as e:
         conn.rollback()
-        return False
+        print(f"[returns] 退款流水写入失败 return={rid}: {e}", flush=True)
+        return False, f"退款流水写入失败：{e}"
     finally:
         conn.close()
 
@@ -607,8 +702,25 @@ def create_return(order_id, user, reason="", return_type="return", quantity=None
         init_status = "requested"
 
     conn = get_conn()
+    order_row = {}
     try:
         with conn.cursor() as cur:
+            # 先锁订单行，再算「已申请数量 / 可退额度」：并发申请时后到的一方会等锁，
+            # 拿到的是最新额度，避免两个请求都读到旧额度、一起通过校验造成退超。
+            cur.execute(
+                "SELECT id, quantity, price, pay_status, sku_id, reservation_id, order_status "
+                "FROM `order` WHERE id=%s FOR UPDATE",
+                (str(order_id),),
+            )
+            order_row = cur.fetchone() or {}
+            try:
+                locked_qty = int(order_row.get("quantity") or 0)
+            except (TypeError, ValueError):
+                locked_qty = 0
+            if locked_qty > 0:
+                # 以加锁读到的整单数量为准（前面的快照可能已被并发修改）
+                order_qty = locked_qty
+
             # 已申请的退换/退款数量（商家已拒绝的不占额度）
             cur.execute(
                 f"SELECT COALESCE(SUM(quantity), 0) AS q FROM {RETURN_TABLE} "
@@ -658,6 +770,18 @@ def create_return(order_id, user, reason="", return_type="return", quantity=None
                  product_name, owner_id, return_type, req, order.get("waybill"), None,
                  address, reason, images_json, CARRIER, init_status, now),
             )
+            if unshipped and req >= order_qty:
+                # 未发货整单退回：同一事务内把订单收口为「已取消」，
+                # 否则售后已完成、商家却还能继续发货，货物与资金口径就错位了。
+                # （部分数量退款不动订单：剩下的商品还要照常发出、钱也还留在订单里。）
+                cur.execute(
+                    f"UPDATE `order` SET order_status='cancelled' "
+                    "WHERE id=%s AND (order_status IS NULL OR order_status='pending_shipment')",
+                    (str(order_id),),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return False, "订单状态已变化（可能已发货），请刷新后重试", None
         conn.commit()
     except Exception as e:
         conn.rollback()
@@ -666,11 +790,47 @@ def create_return(order_id, user, reason="", return_type="return", quantity=None
         conn.close()
 
     found, data = get_return(return_id)
+    ledger_tip = ""
     if unshipped:
-        # 未发货：无需理由、无需商家同意、不走仲裁，提交即完成
+        # 未发货：无需理由、无需商家同意、不走仲裁，提交即完成。
+        # 库存与资金收口在这里做（库存模块是独立事务，失败只打印并提示，不反转售后单本身）。
+        from 公共 import inventory
+        paid = str(order_row.get("pay_status") or "") == "paid"
+        full = (req >= order_qty)          # 是否整单退回：只有整单才取消订单 / 释放整张预占
+        if paid:
+            sku = str(order_row.get("sku_id") or "").strip()
+            if sku and req > 0:
+                try:
+                    ok_s, msg_s = inventory.restock(sku, req, reason=f"未发货退款回补({return_id})")
+                except Exception as e:
+                    ok_s, msg_s = False, str(e)
+                if not ok_s:
+                    print(f"[returns] 未发货退款回补库存失败 return={return_id}: {msg_s}", flush=True)
+                    ledger_tip += "（库存回补失败，请联系管理员）"
+            # 已支付订单才有真实资金退回：记一笔退款流水（唯一键幂等，失败可重放）
+            ok_l, msg_l = record_refund_ledger(return_id, remark="未发货提交即完成退款")
+            if not ok_l:
+                print(f"[returns] 退款流水写入失败 return={return_id}: {msg_l}", flush=True)
+                ledger_tip += "（已受理，退款流水稍后重试）"
+        elif full:
+            # 未支付订单没有真实资金流入：只释放预占，不记退款流水
+            # （记了会虚增退款金额并占用该订单的退款额度）
+            rid_res = str(order_row.get("reservation_id") or "").strip()
+            if rid_res:
+                try:
+                    ok_r, msg_r = inventory.release(rid_res, reason="未发货退款取消订单")
+                except Exception as e:
+                    ok_r, msg_r = False, str(e)
+                if not ok_r:
+                    print(f"[returns] 未支付订单释放预占失败 order={order_id}: {msg_r}", flush=True)
+                    ledger_tip += "（库存预占释放失败，请稍后重试或联系管理员）"
+        else:
+            # 部分数量退款：预占还要留给没退的商品继续发货，不能整张释放
+            print(f"[returns] 未发货部分退款，保留剩余商品预占 order={order_id} "
+                  f"return={return_id} qty={req}/{order_qty}", flush=True)
         message = (f"商品尚未发货，已直接为你完成{type_text}"
                    f"（订单 {order_id}，{product_name} ×{req}，售后单号 {return_id}）。"
-                   f"无需理由、无需商家同意、不走仲裁。")
+                   f"无需理由、无需商家同意、不走仲裁。{ledger_tip}")
     elif is_refund:
         message = (f"已为订单 {order_id}（{product_name} ×{req}）提交退款申请，"
                    f"等待商家处理（售后单号 {return_id}）")
@@ -815,11 +975,9 @@ def reship_exchange(return_id, waybill, owner_id=None, product_names=None):
     finally:
         conn.close()
 
-    # 换货完成（重新发货）：记录退款/换货流水（货款退回 + 新货发出）
-    try:
-        record_refund_ledger(return_id, remark="换货完成（重发）")
-    except Exception:
-        pass
+    # 换货完成（重新发货）不产生退款：货款不退、只是换个货再发一次，
+    # 因此这里**不记退款流水**（记了会把换货金额算进退款额，虚增退款并占用退款额度）。
+    # 需要留痕的只有状态与新的 reship_waybill，已在上面写入。
 
     # 新运单登记进物流表：顾客 / 商家都能按新单号查到这次换货的物流
     create_logistics(
@@ -1095,27 +1253,54 @@ def _owns_return(row, owner_id, product_names=None):
         return base_goodsname(row.get("goodsname")) in names
     return False
 
+_RETURN_LIST_COLUMNS = (
+    "id, order_id, user_id, user_name, goodsname, owner_id, type, quantity, "
+    "original_waybill, return_waybill, reship_waybill, address, reason, images, "
+    "carrier, status, create_time, shipped_at, estimated_arrival, update_time, reject_reason"
+)
+
+# owner_id 列是否存在：商家售后列表会被前端轮询，确认一次后缓存，避免每次都查 information_schema
+_OWNER_COLUMN_READY = False
+
 def list_returns_for_owner(owner_id, product_names=None, types=None):
-    """某个商户的售后单（退货/换货/退款）。types 可传 ("refund",) 只看退款。"""
+    """某个商户的售后单（退货/换货/退款）。types 可传 ("refund",) 只看退款。
+
+    改为在 SQL 里按 owner_id 过滤（不再全表扫描）；老表若没有 owner_id 列，
+    退回「按商品名兜底」，但必须带 LIMIT 500，避免把整张表读进内存。
+    """
+    global _OWNER_COLUMN_READY
     ok, _ = ensure_return_table()
     if not ok:
         return []
+    want = list(types) if types else None
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT * FROM {RETURN_TABLE}")
+            if not _OWNER_COLUMN_READY:
+                _OWNER_COLUMN_READY = _column_exists(cur, "return_order", "owner_id")
+            has_owner = _OWNER_COLUMN_READY
+            sql = f"SELECT {_RETURN_LIST_COLUMNS} FROM {RETURN_TABLE}"
+            where, params = [], []
+            if has_owner:
+                # 老数据 owner_id 为空：仍带出来，由下面的 _owns_return 按商品归属兜底过滤
+                where.append("(owner_id=%s OR owner_id IS NULL OR owner_id='')")
+                params.append(str(owner_id))
+            if want:
+                where.append("type IN (" + ",".join(["%s"] * len(want)) + ")")
+                params.extend(want)
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY create_time DESC LIMIT 500"
+            cur.execute(sql, params)
             rows = cur.fetchall()
     finally:
         conn.close()
 
-    want = set(types) if types else None
     result = []
     for row in rows:
-        if want is not None and str(row.get("type") or "return") not in want:
-            continue
+        # 老数据 owner_id 为空：仍按商品归属兜底一次，避免漏掉历史售后单
         if _owns_return(row, owner_id, product_names):
             result.append(format_return_row(row))
-    result.sort(key=lambda r: str(r.get("create_time") or ""), reverse=True)
     return result
 
 def next_refund_status(current):
@@ -1157,6 +1342,10 @@ def set_after_sale_status(return_id, status, owner_id=None, product_names=None,
             status = next_refund_status(current)
         if status not in REFUND_STATUS_TEXTS:
             return False, f"不支持的退款状态：{status}", row
+        # 状态机：只允许 REFUND_TRANSITIONS 里列出的流转，refunded/done/cancelled 为终态，
+        # 避免「已退款」被商家再点成「运输中」这类回退、重复退款。
+        if status not in REFUND_TRANSITIONS.get(current, set()):
+            return False, f"状态不允许从「{current}」变为「{status}」", row
     else:
         # 退货 / 换货：只能在「待商家确认」阶段同意或拒绝
         if current != "requested":
@@ -1179,6 +1368,7 @@ def set_after_sale_status(return_id, status, owner_id=None, product_names=None,
         order_received = actually_received(get_order_with_logistics(row.get("order_id")))
 
     conn = get_conn()
+    ledger_remark = None
     try:
         with conn.cursor() as cur:
             if status == "approved" and rtype in ("return", "exchange"):
@@ -1186,8 +1376,9 @@ def set_after_sale_status(return_id, status, owner_id=None, product_names=None,
                     # 已签收：平台生成退货快递单号
                     waybill = _new_return_waybill(cur, row.get("user_id"), row.get("address"))
                     cur.execute(
-                        f"UPDATE {RETURN_TABLE} SET status=%s, return_waybill=%s WHERE id=%s",
-                        (status, waybill, return_id),
+                        f"UPDATE {RETURN_TABLE} SET status=%s, return_waybill=%s "
+                        "WHERE id=%s AND status=%s",
+                        (status, waybill, return_id, current),
                     )
                 else:
                     # 未签收：原运单号不变，直接进入退回运输并按时长自动完成
@@ -1195,20 +1386,26 @@ def set_after_sale_status(return_id, status, owner_id=None, product_names=None,
                     eta = now + timedelta(seconds=load_default_delay())
                     cur.execute(
                         f"UPDATE {RETURN_TABLE} SET status='shipping', return_waybill=%s, "
-                        "shipped_at=%s, estimated_arrival=%s WHERE id=%s",
+                        "shipped_at=%s, estimated_arrival=%s WHERE id=%s AND status=%s",
                         (str(row.get("original_waybill") or "").strip() or None,
-                         now, eta, return_id),
+                         now, eta, return_id, current),
                     )
-                    # 未签收即时退货：货款直接退回，记录退款流水
-                    try:
-                        record_refund_ledger(return_id, remark="未签收即时退货退款")
-                    except Exception:
-                        pass
+                    # 未签收即时退货：货款直接退回，等状态更新成功后再记流水（见下方事务外处理）
+                    ledger_remark = "未签收即时退货退款"
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return False, "该售后单已被他人处理", row
             else:
                 cur.execute(
-                    f"UPDATE {RETURN_TABLE} SET status=%s, reject_reason=%s WHERE id=%s",
-                    (status, reject_reason or str(row.get("reject_reason") or ""), return_id),
+                    f"UPDATE {RETURN_TABLE} SET status=%s, reject_reason=%s "
+                    "WHERE id=%s AND status=%s",
+                    (status, reject_reason or str(row.get("reject_reason") or ""),
+                     return_id, current),
                 )
+                if cur.rowcount != 1:
+                    # 乐观并发：别人已经把这单改走了（如另一商户 / 另一标签页）
+                    conn.rollback()
+                    return False, "该售后单已被他人处理", row
         conn.commit()
     except Exception as e:
         conn.rollback()
@@ -1216,12 +1413,17 @@ def set_after_sale_status(return_id, status, owner_id=None, product_names=None,
     finally:
         conn.close()
 
-    if (rtype == "refund" and status in ("refunded", "done")) or \
-       (rtype in ("return", "exchange") and status == "done"):
-        try:
-            record_refund_ledger(return_id)
-        except Exception:
-            pass
+    # 退款流水：只在资金终态 / 未签收即时退货时记一笔。放事务外调用（独立连接），
+    # 失败不能静默：打印服务端日志，并在提示里说明「已受理，流水稍后重试」。
+    ledger_tip = ""
+    need_ledger = (rtype == "refund" and status in ("refunded", "done")) or \
+                  (rtype in ("return", "exchange") and status == "done") or \
+                  bool(ledger_remark)
+    if need_ledger:
+        ok_l, msg_l = record_refund_ledger(return_id, remark=ledger_remark)
+        if not ok_l:
+            print(f"[returns] 退款流水写入失败 return={return_id}: {msg_l}", flush=True)
+            ledger_tip = f"；但{msg_l}，请稍后重试或联系平台"
 
     if status == "approved" and rtype in ("return", "exchange") and order_received:
         register_return_logistics(
@@ -1230,7 +1432,7 @@ def set_after_sale_status(return_id, status, owner_id=None, product_names=None,
         )
 
     found, data = get_return(return_id)
-    return True, f"售后单 {return_id} 已更新为「{data.get('status_text')}」", data
+    return True, f"售后单 {return_id} 已更新为「{data.get('status_text')}」{ledger_tip}", data
 
 # 兼容旧名称
 def set_refund_status(return_id, status, owner_id=None, product_names=None):

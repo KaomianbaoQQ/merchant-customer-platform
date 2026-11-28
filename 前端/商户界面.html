@@ -502,7 +502,7 @@
       </div>
       <div id="authRegister" style="display:none">
         <input class="inp" id="regUsername" placeholder="用户名（3-32 位中英文/数字/下划线）">
-        <input class="inp" id="regPassword" type="password" placeholder="密码（至少 6 位，仅字母和数字）">
+        <input class="inp" id="regPassword" type="password" placeholder="密码（6-64 位，可用字母/数字/符号）">
         <input class="inp" id="regPassword2" type="password" placeholder="再次输入密码">
         <input class="inp" id="regName" placeholder="联系人姓名">
         <input class="inp" id="regShop" placeholder="店铺名称（选填）">
@@ -699,7 +699,8 @@ const API_ORIGIN = (function(){
   if (location.protocol !== 'file:') return '';
   try {
     const q = new URLSearchParams(location.search).get('api');
-    if (q) return q.replace(/\/+$/, '');
+    // 只接受 http/https 绝对地址：?api=javascript:... 会被当成可执行链接
+    if (q && /^https?:\/\//i.test(q)) return q.replace(/\/+$/, '');
   } catch (e) {}
   return 'http://127.0.0.1:8000';
 })();
@@ -720,9 +721,11 @@ let chatTimer = null;
 let unreadTimer = null;
 let refunds = [];
 let refundTimer = null;
+let badgeRefundTimer = null;   // 退款角标轮询（不在退款页时也跑）
 let merchantOrders = [];
 let orderFilter = '';
 let orderTimer = null;
+let badgeOrderTimer = null;    // 订单角标轮询（不在订单页时也跑）
 let chatOrdersSig = '';
 let chatOrdersData = [];    
 let statsProductId = null;
@@ -837,6 +840,8 @@ function showAuth(){
   if (unreadTimer){ clearInterval(unreadTimer); unreadTimer = null; }
   if (refundTimer){ clearInterval(refundTimer); refundTimer = null; }
   if (orderTimer){ clearInterval(orderTimer); orderTimer = null; }
+  if (badgeRefundTimer){ clearInterval(badgeRefundTimer); badgeRefundTimer = null; }
+  if (badgeOrderTimer){ clearInterval(badgeOrderTimer); badgeOrderTimer = null; }
   
   products = [];
   categories = [];
@@ -907,8 +912,8 @@ async function submitAuth(){
       const name = $('regName').value.trim();
       const shop = $('regShop').value.trim();
       if (!username || !password || !name){ tip.textContent = '请填写用户名、密码与姓名'; return; }
-      if (!/^[A-Za-z0-9]{6,}$/.test(password)){
-        tip.textContent = '密码至少 6 位，且只能包含字母和数字（不允许特殊字符）'; return;
+      if (!/^[\x21-\x7e\u4e00-\u9fa5]{6,64}$/.test(password)){
+        tip.textContent = '密码需为 6-64 位，可使用字母、数字与常见符号'; return;
       }
       if (password !== password2){ tip.textContent = '两次输入的密码不一致'; return; }
       const reg = await api('POST', '/register', {
@@ -1113,7 +1118,7 @@ function renderList(){
   box.innerHTML = list.map(p => {
     const imgs = productImages(p);
     const cover = imgs.length
-      ? '<img src="' + imgUrl(imgs[0]) + '" alt="" onerror="this.parentNode.innerHTML=\'<span class=&quot;ph&quot;>图</span>\'">'
+      ? '<img src="' + imgUrl(imgs[0]) + '" alt="" loading="lazy" decoding="async" onerror="this.parentNode.innerHTML=\'<span class=&quot;ph&quot;>图</span>\'">'
       : '<span class="ph">图</span>';
     return '<div class="row" data-id="' + esc(p.id) + '">' +
       '<div class="thumb">' + cover + '</div>' +
@@ -1594,14 +1599,16 @@ function startUnreadPolling(){
     loadConversations(false);
   }, 6000);
   
-  setInterval(function(){
+  if (badgeRefundTimer){ clearInterval(badgeRefundTimer); badgeRefundTimer = null; }
+  badgeRefundTimer = setInterval(function(){
     if (!token) return;
     const view = $('view-refunds');
     if (view && view.classList.contains('active')) return;  // 退款页已单独轮询
     loadRefunds(false);
   }, 8000);
   // 待发货数量轮询（不在订单页时也保持红点）
-  setInterval(function(){
+  if (badgeOrderTimer){ clearInterval(badgeOrderTimer); badgeOrderTimer = null; }
+  badgeOrderTimer = setInterval(function(){
     if (!token) return;
     const view = $('view-orders');
     if (view && view.classList.contains('active')) return;  // 订单页已单独轮询
@@ -1729,7 +1736,7 @@ function messagesHtml(msgs){
     const imgs = Array.isArray(m.images) ? m.images : [];
     const imgHtml = imgs.length
       ? '<div class="chat-msg-imgs">' + imgs.map(u =>
-          '<img src="' + esc(u) + '" onclick="previewLightbox(\'' + esc(u) + '\')" alt="图片" />'
+          '<img src="' + esc(u) + '" data-url="' + esc(u) + '" onclick="previewLightbox(this.dataset.url)" alt="图片" />'
         ).join('') + '</div>'
       : '';
     const textHtml = m.text ? esc(m.text) : (imgs.length ? '' : '');
@@ -2164,7 +2171,7 @@ function renderRefunds(){
       ? '<div class="rc-meta">拒绝理由：' + esc(r.reject_reason) + '</div>' : '';
     const imgsLine = (Array.isArray(r.images) && r.images.length)
       ? '<div class="rc-meta">上传凭证：</div><div class="rc-imgs">' + r.images.map(u =>
-          '<img src="' + esc(u) + '" onclick="previewLightbox(\'' + esc(u) + '\')" alt="凭证" />'
+          '<img src="' + esc(u) + '" data-url="' + esc(u) + '" onclick="previewLightbox(this.dataset.url)" alt="凭证" />'
         ).join('') + '</div>'
       : '';
     return '<div class="refund-card">' +

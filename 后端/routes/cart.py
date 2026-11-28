@@ -7,6 +7,8 @@
   DELETE /api/cart/<product_id>     删除某商品（sku_id 可选，区分同商品不同规格）
   DELETE /api/cart                  清空
 """
+import threading
+
 from flask import Blueprint, jsonify, request
 
 from 公共.db_config import get_conn
@@ -30,14 +32,26 @@ CREATE TABLE IF NOT EXISTS `cart` (
 """
 
 
+_ensure_lock = threading.Lock()
+_ensured = False
+
+
 def _ensure():
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(CREATE_SQL)
-        conn.commit()
-    finally:
-        conn.close()
+    """建表只做一次：进程内双检，避免每个请求都执行 CREATE TABLE。"""
+    global _ensured
+    if _ensured:
+        return
+    with _ensure_lock:
+        if _ensured:
+            return
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(CREATE_SQL)
+            conn.commit()
+        finally:
+            conn.close()
+        _ensured = True
 
 
 def _require_user():
@@ -92,6 +106,9 @@ def api_cart_add():
         qty = 1
     if qty < 0:
         qty = 0
+    # 单次加购数量夹到 1..999（0 仍表示删除该行）
+    if qty > 999:
+        qty = 999
     if not pid:
         return jsonify({"ok": False, "error": "缺少 product_id"}), 400
 

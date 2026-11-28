@@ -15,13 +15,14 @@ from 公共 import behavior
 from 公共.admin_auth import verify_token
 from 智能分析 import 用户画像 as profiles_mod
 from 智能分析 import 购买预测 as predict_mod
+from ..common import resolve_user
 
 bp = Blueprint("analytics", __name__, url_prefix="/api")
 
 def _admin():
     auth = request.headers.get("Authorization") or ""
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else \
-        (request.headers.get("X-Platform-Token") or request.args.get("token") or "")
+    token = (auth[7:].strip() if auth.lower().startswith("bearer ")
+             else (request.headers.get("X-Platform-Token") or ""))
     return verify_token(token)
 
 def _require_admin():
@@ -37,12 +38,19 @@ def api_behavior():
     只在能识别出顾客身份时记录（未登录用户没有 user_id，无法归属到画像）。
     """
     data = request.get_json(silent=True) or {}
-    user = data.get("user") or {}
-    uid = str(user.get("id") or data.get("user_id") or "").strip()
     event = str(data.get("event") or "").strip()
     pid = str(data.get("product_id") or "").strip()
-    if not uid or not pid or event not in behavior.EVENTS:
+    if not pid or event not in behavior.EVENTS:
         return jsonify({"ok": False, "error": "缺少 user / product_id 或 event 非法"}), 400
+
+    # 归属只认令牌身份：身份不明直接忽略，绝不按前端自报的 user_id 记账
+    user = resolve_user(data.get("user"))
+    if user is None:
+        return jsonify({"ok": True})
+    arg_uid = str(data.get("user_id") or "").strip()
+    if arg_uid and arg_uid != user["id"]:
+        return jsonify({"ok": True})
+    uid = user["id"]
 
     product = store.get_product(pid, include_offline=True) or {}
     behavior.record(

@@ -58,8 +58,9 @@ def api_logistics(waybill):
         return jsonify({"message": "未查询到该物流单号"}), 404
 
     if not user.get("is_admin"):
+        # 归属不明（运单没记 user_id）时一律拒绝：默认拒绝而不是默认放行
         owner = str(row.get("user_id") or "").strip()
-        if owner and owner != user["id"]:
+        if str(owner or "") != str(user["id"]):
             return jsonify({"ok": False, "error": "无权查看他人的物流信息"}), 403
 
     # 前端拿到时间戳后也会每秒本地重算，保证「实时」。

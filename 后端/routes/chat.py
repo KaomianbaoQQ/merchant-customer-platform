@@ -10,8 +10,23 @@ from flask import Blueprint, jsonify, request
 
 from 公共 import store
 from 客服.auto_reply_service import handle_chat_message
+from ..common import resolve_user
 
 bp = Blueprint("merchant_chat", __name__, url_prefix="/api")
+
+def _identity(raw):
+    """解析会话身份：一律以 resolve_user（令牌）为准。
+
+    未登录只当游客：编号必须带 guest 前缀（否则统一归为 guest），
+    显示名固定为「游客」，不接受前端传来的 name 冒充他人。
+    """
+    user = resolve_user(raw)
+    if user is not None:
+        return user
+    gid = str((raw or {}).get("id") or "").strip() if isinstance(raw, dict) else ""
+    if not gid.startswith("guest"):
+        gid = "guest"
+    return {"id": gid, "name": "游客"}
 
 @bp.post("/chat")
 def api_send():
@@ -22,7 +37,7 @@ def api_send():
         return jsonify({"ok": False, "error": "请输入消息内容或上传图片"}), 400
     merchant_id = str(data.get("merchant_id") or "platform").strip() or "platform"
     merchant_name = str(data.get("merchant_name") or "").strip()
-    user = data.get("user") or {}
+    user = _identity(data.get("user"))
     result = handle_chat_message(
         text,
         product=data.get("product"),
@@ -34,13 +49,18 @@ def api_send():
     if not result.get("ok"):
         return jsonify(result), 400
     # 顾客此刻就在客服面板里：刚生成的机器人 / 商家消息直接算「已读」
-    store.mark_read(merchant_id, str(user.get("id") or "guest").strip() or "guest", "user")
+    store.mark_read(merchant_id, str(user["id"]), "user")
     return jsonify(result)
 
 @bp.get("/chat")
 def api_poll():
     merchant_id = str(request.args.get("merchant_id") or "platform").strip() or "platform"
-    user_id = str(request.args.get("user_id") or "guest").strip() or "guest"
+    arg_uid = str(request.args.get("user_id") or "").strip()
+    user = _identity({"id": arg_uid})
+    # 会话归属只认身份：只有管理员才允许用 query 里的 user_id 看别人的会话
+    user_id = user["id"]
+    if user.get("is_admin") and arg_uid:
+        user_id = arg_uid
     store.mark_read(merchant_id, user_id, "user")
     thread = store.get_thread(merchant_id, user_id)
     return jsonify({

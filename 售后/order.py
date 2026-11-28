@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 from 公共.db_config import get_conn, get_read_conn
 from 物流.repository import ensure_logistics, create_logistics, waybill_exists
@@ -504,6 +505,7 @@ def get_orders_by_user(user_id, limit=None):
         sql += " LIMIT %s"
         params.append(int(limit))
 
+    rows = []       # 预初始化：下面查询/取数任一步异常时不会 UnboundLocalError
     conn = get_read_conn()
     try:
         with conn.cursor() as cur:
@@ -662,6 +664,17 @@ def create_checkout_orders(items, operator, address, waybill=None, phone=None,
         if not ok_res:
             return False, msg_res, []
         reservation_id = rid
+    elif str(reservation_id).startswith("R"):
+        # 只有本地库存预占单（R 开头）才校验存在性与归属；
+        # 分布式 Worker 传的是 Redis 侧的 "poc:xxx" 预占号，库里查不到，校验了会拒掉全部异步下单。
+        from 公共 import inventory
+        info = inventory.get_reservation(reservation_id)
+        if not info:
+            return False, "库存预占单不存在或已失效，请重新下单", []
+        if str(info.get("user_id") or "") != str(operator.get("id") or ""):
+            return False, "库存预占单不属于当前用户，无法下单", []
+        if str(info.get("status") or "") != "reserved":
+            return False, f"库存预占单已处理（{info.get('status')}），请重新下单", []
 
     group_id = group_id or ("G" + uuid.uuid4().hex[:12])
     order_ids = []
@@ -703,6 +716,17 @@ def create_checkout_orders(items, operator, address, waybill=None, phone=None,
         return True, tip, order_ids
     except Exception as e:
         conn.rollback()
+        # 订单没落库：把本次预占释放掉，否则库存会被锁到 TTL 到期（预占泄漏）。
+        # 只处理本地预占单（R 开头）；分布式 Worker 的 "poc:xxx" 由 Worker 自己释放。
+        rid_release = _s(reservation_id)
+        if rid_release.startswith("R"):
+            try:
+                from 公共 import inventory
+                ok_rel, msg_rel = inventory.release(rid_release, reason="下单失败回滚")
+                if not ok_rel:
+                    print(f"[order] 下单失败后释放预占失败 rid={rid_release}: {msg_rel}", flush=True)
+            except Exception as e2:
+                print(f"[order] 下单失败后释放预占异常 rid={rid_release}: {e2}", flush=True)
         return False, f"下单失败：{e}", []
     finally:
         conn.close()
@@ -740,7 +764,8 @@ def pay_by_order(order_id, user_id=None):
     try:
         with conn.cursor() as cur:
             cur.execute(
-                f"SELECT id, reservation_id, user_id, pay_status FROM {TABLE} WHERE id=%s",
+                f"SELECT id, reservation_id, user_id, pay_status, order_status "
+                f"FROM {TABLE} WHERE id=%s",
                 (oid,),
             )
             row = cur.fetchone()
@@ -755,6 +780,9 @@ def pay_by_order(order_id, user_id=None):
         return False, "无权支付他人的订单"
     if str(row.get("pay_status") or "") == "paid":
         return True, "该订单已支付，无需重复支付"
+    # 已取消 / 已完成的订单不能再支付，否则钱收了货也没了（或重复入账）
+    if str(row.get("order_status") or "") in ("cancelled", "completed"):
+        return False, "订单已取消或已完成，不能支付"
     if not set_pay_status(rid, "paid"):
         return False, "支付状态更新失败"
     from 公共 import inventory
@@ -1260,21 +1288,30 @@ def ship_orders(order_id, waybill, product_ids, product_names, delay_second=None
         skipped = []
 
     target_ids = [r.get("id") for r in targets]
-    ok, msg, logistics = create_logistics(
-        target_ids, order.get("user_id"), order.get("name"), order.get("address"),
-        delay_second=delay_second, waybill=code,
-    )
-    if not ok:
-        return False, msg, None
-
     conn = get_conn()
+    logistics = None
     try:
         with conn.cursor() as cur:
             placeholders = ",".join(["%s"] * len(target_ids))
+            # 先按「未发货」条件占住订单行：waybill 已经有值 / 状态不允许的订单不会被覆盖，
+            # 并发两个商家（或同一商家双击）时只有一个请求能改成功。
             cur.execute(
-                f"UPDATE {TABLE} SET waybill=%s, order_status='shipped' WHERE id IN ({placeholders})",
+                f"UPDATE {TABLE} SET waybill=%s, order_status='shipped' "
+                f"WHERE id IN ({placeholders}) AND (waybill IS NULL OR waybill='')",
                 [code] + target_ids,
             )
+            if cur.rowcount != len(target_ids):
+                conn.rollback()
+                return False, "订单已被发货或状态不允许", None
+            # 物流记录在订单事务提交前写入：失败就整体回滚，
+            # 不会出现「物流有了、订单还没发货」的半成品状态。
+            ok, msg, logistics = create_logistics(
+                target_ids, order.get("user_id"), order.get("name"), order.get("address"),
+                delay_second=delay_second, waybill=code,
+            )
+            if not ok:
+                conn.rollback()
+                return False, msg, None
         conn.commit()
     except Exception as e:
         conn.rollback()
@@ -1297,6 +1334,9 @@ def confirm_receipt(order_id, user_id):
     if not oid or not uid:
         return False, "参数缺失", None
     conn = get_conn()
+    claim = 0          # 本次是否抢到了「商家入账」名额（1=抢到）
+    mid = ""
+    amount = 0.0
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1327,26 +1367,50 @@ def confirm_receipt(order_id, user_id):
                     "WHERE waybill=%s AND delivered_at IS NULL",
                     (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), wb),
                 )
-            # 订单完成：给对应商家余额入账（按行归属，避免重复入账）
-            if not int(row.get("revenue_settled") or 0):
-                mid = str(row.get("merchant_id") or "").strip()
-                try:
-                    amount = round(float(row.get("price") or 0) * int(row.get("quantity") or 0), 2)
-                except (TypeError, ValueError):
-                    amount = 0.0
-                if mid and amount > 0:
-                    from 公共 import platform_state
-                    platform_state.credit_revenue(mid, amount, oid, "订单完成入账")
-                    cur.execute(
-                        f"UPDATE {TABLE} SET revenue_settled=1 WHERE id=%s", (oid,)
-                    )
+            # 订单完成：给对应商家余额入账。先用条件更新抢占 revenue_settled 标志，
+            # 只有 rowcount==1 的请求才真正加余额 —— 并发 / 重试都不会重复入账。
+            mid = str(row.get("merchant_id") or "").strip()
+            try:
+                amount = float(
+                    (Decimal(str(row.get("price") or 0))
+                     * Decimal(str(int(row.get("quantity") or 0)))).quantize(Decimal("0.01"))
+                )
+            except (InvalidOperation, TypeError, ValueError):
+                amount = 0.0
+            if mid and amount > 0:
+                cur.execute(
+                    f"UPDATE {TABLE} SET revenue_settled=1 WHERE id=%s AND revenue_settled=0",
+                    (oid,),
+                )
+                claim = cur.rowcount
         conn.commit()
-        return True, "已确认收货，订单完成", "completed"
     except Exception as e:
         conn.rollback()
         return False, f"确认收货失败：{e}", None
     finally:
         conn.close()
+
+    if claim:
+        try:
+            from 公共 import platform_state
+            platform_state.credit_revenue(mid, amount, oid, "订单完成入账")
+        except Exception as e:
+            # 入账失败：把标志改回 0，避免「余额没加、标志却写了」导致永久漏账
+            print(f"[order] 商家入账失败，回滚入账标志 order={oid}: {e}", flush=True)
+            try:
+                c2 = get_conn()
+                try:
+                    with c2.cursor() as cur2:
+                        cur2.execute(
+                            f"UPDATE {TABLE} SET revenue_settled=0 WHERE id=%s", (oid,)
+                        )
+                    c2.commit()
+                finally:
+                    c2.close()
+            except Exception as e2:
+                print(f"[order] 回滚入账标志失败 order={oid}: {e2}", flush=True)
+            return False, f"已确认收货，但商家入账失败：{e}", "completed"
+    return True, "已确认收货，订单完成", "completed"
 
 def cancel_order(order_id, user_id):
     """发货前取消订单：仅当「待发货(pending_shipment)」时可取消。
@@ -1358,6 +1422,11 @@ def cancel_order(order_id, user_id):
     if not oid or not uid:
         return False, "参数缺失", None
     conn = get_conn()
+    rid = ""
+    paid = False
+    qty = 0
+    sku_id = ""
+    refunded = False
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1375,57 +1444,77 @@ def cancel_order(order_id, user_id):
                 return True, "该订单已取消", "cancelled"
             if status != "pending_shipment":
                 return False, "订单已发货或已完成，无法取消", status
-            # 取消时按支付状态分别处理库存：
-            #             「退款流水 + 库存回补」，否则订单取消了货却白扣。
+
             rid = _s(row.get("reservation_id"))
             paid = str(row.get("pay_status") or "") == "paid"
-            refunded = False
-            if rid:
-                from 公共 import inventory
-                try:
-                    ok_rel, _msg_rel = inventory.release(rid, reason="用户取消订单")
-                except Exception:
-                    ok_rel = False
-                if not ok_rel and paid:
-                    try:
-                        qty = int(row.get("quantity") or 0)
-                    except (TypeError, ValueError):
-                        qty = 0
-                    sku_id = _s(row.get("sku_id"))
-                    if sku_id and qty > 0:
-                        inventory.restock(sku_id, qty, reason=f"订单取消退款({oid})")
-                    # 退款流水（幂等：同一订单只记一条取消退款）
-                    lid = "CANCEL:" + oid
-                    cur.execute(
-                        "SELECT id FROM `refund_ledger` WHERE return_id=%s", (lid,)
-                    )
-                    if not cur.fetchone():
-                        try:
-                            amount = round(float(row.get("price") or 0) * qty, 2)
-                        except (TypeError, ValueError):
-                            amount = 0.0
-                        cur.execute(
-                            "INSERT INTO `refund_ledger` "
-                            "(id, return_id, order_id, user_id, user_name, owner_id, "
-                            "type, amount, channel, status, remark) "
-                            "VALUES (%s, %s, %s, %s, %s, %s, 'refund', %s, "
-                            "'原路退回(模拟)', 'done', %s)",
-                            ("RF" + datetime.now().strftime("%Y%m%d%H%M%S")
-                             + uuid.uuid4().hex[:8].upper(),
-                             lid, oid, _s(row.get("user_id")), uid,
-                             _s(row.get("merchant_id")), amount,
-                             f"未发货取消订单退款：{row.get('goodsname') or ''}"),
-                        )
-                    refunded = True
+            sku_id = _s(row.get("sku_id"))
+            try:
+                qty = int(row.get("quantity") or 0)
+            except (TypeError, ValueError):
+                qty = 0
+
+            # 订单状态与退款流水放在同一事务里：条件更新保证并发只有一个请求能取消成功，
+            # 流水用唯一键幂等（重试 / 重复点击不会多记一笔）。
             cur.execute(
                 f"UPDATE {TABLE} SET order_status='cancelled', "
-                f"pay_status=IF(pay_status='paid','cancelled',pay_status) WHERE id=%s",
+                f"pay_status=IF(pay_status='paid','cancelled',pay_status) "
+                "WHERE id=%s AND order_status='pending_shipment'",
                 (oid,),
             )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return False, "订单状态已变化（可能已发货），请刷新后重试", None
+
+            if paid:
+                try:
+                    amount = float(
+                        (Decimal(str(row.get("price") or 0))
+                         * Decimal(str(qty))).quantize(Decimal("0.01"))
+                    )
+                except (InvalidOperation, TypeError, ValueError):
+                    amount = 0.0
+                cur.execute(
+                    "INSERT INTO `refund_ledger` "
+                    "(id, return_id, order_id, user_id, user_name, owner_id, "
+                    "type, amount, channel, status, remark) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, 'refund', %s, "
+                    "'原路退回(模拟)', 'done', %s) "
+                    "ON DUPLICATE KEY UPDATE id=id",
+                    ("RF" + datetime.now().strftime("%Y%m%d%H%M%S")
+                     + uuid.uuid4().hex[:8].upper(),
+                     "CANCEL:" + oid, oid, _s(row.get("user_id")), uid,
+                     _s(row.get("merchant_id")), amount,
+                     f"未发货取消订单退款：{row.get('goodsname') or ''}"),
+                )
+                refunded = True
         conn.commit()
-        return True, ("订单已取消，款项原路退回" if refunded else "订单已取消"), "cancelled"
     except Exception as e:
         conn.rollback()
         return False, f"取消订单失败：{e}", None
     finally:
         conn.close()
+
+    # 库存处理放在订单事务提交之后：预占释放 / 实物回补各自是独立的库存事务，
+    # 失败不影响「订单已取消」这个既成事实，但必须打印并把风险告知调用方，不能静默。
+    inventory_note = ""
+    if paid:
+        if sku_id and qty > 0:
+            try:
+                from 公共 import inventory
+                ok_r, msg_r = inventory.restock(sku_id, qty, reason=f"订单取消退款({oid})")
+            except Exception as e:
+                ok_r, msg_r = False, str(e)
+            if not ok_r:
+                print(f"[order] 取消订单后回补库存失败 order={oid}: {msg_r}", flush=True)
+                inventory_note = "，库存回补失败，请联系管理员"
+    elif rid:
+        try:
+            from 公共 import inventory
+            ok_r, msg_r = inventory.release(rid, reason="用户取消订单")
+        except Exception as e:
+            ok_r, msg_r = False, str(e)
+        if not ok_r:
+            print(f"[order] 取消订单后释放预占失败 order={oid} rid={rid}: {msg_r}", flush=True)
+            inventory_note = "，库存预占释放失败，请联系管理员"
+
+    return True, ("订单已取消，款项原路退回" if refunded else "订单已取消") + inventory_note, "cancelled"

@@ -309,7 +309,8 @@ const API_ORIGIN = (function(){
   if (location.protocol !== 'file:') return '';
   try {
     const q = new URLSearchParams(location.search).get('api');
-    if (q) return q.replace(/\/+$/, '');
+    // 只接受 http/https 绝对地址：?api=javascript:... 会被当成可执行链接
+    if (q && /^https?:\/\//i.test(q)) return q.replace(/\/+$/, '');
   } catch (e) {}
   return 'http://127.0.0.1:8000';
 })();
@@ -331,7 +332,6 @@ const TABS = [
   ['tracking', '快递查询'],
 ];
 let TOKEN = localStorage.getItem('platform_token') || '';
-let ADMIN = null;
 let currentTab = 'overview';
 let chatTarget = null;      // 当前正在与哪个商家对话
 let convTarget = null;      // 当前查看的会话
@@ -346,7 +346,7 @@ function toast(msg) {
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/`/g, '&#96;');
 }
 function money(n) { return '¥' + Number(n || 0).toFixed(2); }
 function stars(n) { return '<span class="stars">' + '★'.repeat(n) + '</span>' + '☆'.repeat(Math.max(0, 5 - n)); }
@@ -396,7 +396,6 @@ async function doLogin() {
     const data = await res.json();
     if (!data.ok) { msg.textContent = data.error || '登录失败'; return; }
     TOKEN = data.token;
-    ADMIN = data.admin;
     localStorage.setItem('platform_token', TOKEN);
     enterApp();
   } catch (e) {
@@ -405,8 +404,10 @@ async function doLogin() {
 }
 function doLogout(silent) {
   stopClusterAuto();
+  // 退出时一并停掉公网状态轮询，否则它会带着空令牌持续 401
+  if (typeof publicTimer !== 'undefined' && publicTimer) { clearInterval(publicTimer); publicTimer = null; }
   if (TOKEN) { fetch(API + '/logout', { method: 'POST', headers: { 'Authorization': 'Bearer ' + TOKEN } }).catch(() => {}); }
-  TOKEN = ''; ADMIN = null;
+  TOKEN = '';
   localStorage.removeItem('platform_token');
   renderAlertBanner([]);   // 退出登录时隐藏转人工横幅
   document.getElementById('appView').hidden = true;
@@ -622,7 +623,7 @@ function arbRowsHtml(arbitrations){
   return arbitrations.map(a => {
     const imgs = Array.isArray(a.images) ? a.images : [];
     const imgHtml = imgs.length
-      ? `<div class="arb-imgs">${imgs.map(u => `<img src="${esc(u)}" onclick="previewLightbox('${esc(u)}')" alt="凭证" />`).join('')}</div>`
+      ? `<div class="arb-imgs">${imgs.map(u => `<img src="${esc(u)}" data-url="${esc(u)}" onclick="previewLightbox(this.dataset.url)" alt="凭证" />`).join('')}</div>`
       : '';
     return `
     <tr class="arb-row">
@@ -1319,7 +1320,7 @@ async function searchAftersales(status) {
         <td>${esc(a.goodsname)} ×${a.quantity}</td>
         <td>${esc(a.user_name)}</td>
         <td><span class="tag ${a.status_code === 'arbitrating' ? 'warn' : (a.status_code === 'rejected' ? 'danger' : 'ok')}">${esc(a.status_text)}</span>
-          ${a.reject_reason ? `` : ''}</td>
+          ${a.reject_reason ? esc(a.reject_reason) : ''}</td>
         <td>${esc(a.return_waybill || '—')}</td>
         <td>${esc(a.update_time || '')}</td>
       </tr>`).join('')}
@@ -1357,12 +1358,12 @@ async function openArbDetail(rid) {
 
     const arbImgs = Array.isArray(a.images) ? a.images : [];
     const arbImgHtml = arbImgs.length
-      ? `<div class="arb-imgs">${arbImgs.map(u => `<img src="${esc(u)}" onclick="previewLightbox('${esc(u)}')" alt="凭证" />`).join('')}</div>`
+      ? `<div class="arb-imgs">${arbImgs.map(u => `<img src="${esc(u)}" data-url="${esc(u)}" onclick="previewLightbox(this.dataset.url)" alt="凭证" />`).join('')}</div>`
       : '<div class="muted" style="color:#96a0b2;font-size:12px;margin-top:4px">顾客未上传图片凭证</div>';
 
     const pImgs = (p && Array.isArray(p.images)) ? p.images : [];
     const pImgHtml = pImgs.length
-      ? `<div class="arb-imgs" style="margin-top:8px">${pImgs.map(u => `<img src="${esc(u)}" onclick="previewLightbox('${esc(u)}')" alt="商品图" />`).join('')}</div>`
+      ? `<div class="arb-imgs" style="margin-top:8px">${pImgs.map(u => `<img src="${esc(u)}" data-url="${esc(u)}" onclick="previewLightbox(this.dataset.url)" alt="商品图" />`).join('')}</div>`
       : '<div class="muted" style="color:#96a0b2;font-size:12px;margin-top:4px">该商品暂无图片</div>';
 
     const msgs = (thread.messages || []).map(renderArbChatMsg).join('')
@@ -1425,7 +1426,7 @@ async function openArbDetail(rid) {
 function renderArbChatMsg(m) {
   const imgs = Array.isArray(m.images) ? m.images : [];
   const imgHtml = imgs.length
-    ? `<div class="chat-msg-imgs">${imgs.map(u => `<img src="${esc(u)}" onclick="previewLightbox('${esc(u)}')" alt="图片" />`).join('')}</div>`
+    ? `<div class="chat-msg-imgs">${imgs.map(u => `<img src="${esc(u)}" data-url="${esc(u)}" onclick="previewLightbox(this.dataset.url)" alt="图片" />`).join('')}</div>`
     : '';
   const textHtml = m.text ? esc(m.text) : (imgs.length ? '' : '');
   const roleLabel = m.role === 'user' ? '顾客' : (m.role === 'merchant' ? '商家' : (m.role === 'bot' ? '机器人' : esc(m.role)));
@@ -1456,8 +1457,8 @@ async function loadMerchants(box) {
         <button class="btn" onclick="openMerchant('${esc(m.id)}')">详情</button>
         <button class="btn ${m.disabled ? 'btn-ok' : 'btn-danger'}" onclick="setMerchant('${esc(m.id)}','disabled',${!m.disabled})">${m.disabled ? '恢复账号' : '停用账号'}</button>
         <button class="btn ${m.muted ? 'btn-ok' : ''}" onclick="setMerchant('${esc(m.id)}','muted',${!m.muted})">${m.muted ? '解除禁言' : '禁言'}</button>
-        <button class="btn" onclick="openFine('${esc(m.id)}','${esc(m.shop_name)}')">罚款</button>
-        <button class="btn btn-primary" onclick="openChat('${esc(m.id)}','${esc(m.shop_name)}')">对话</button>
+        <button class="btn" data-mid="${esc(m.id)}" data-shop="${esc(m.shop_name)}" onclick="openFine(this)">罚款</button>
+        <button class="btn btn-primary" data-mid="${esc(m.id)}" data-shop="${esc(m.shop_name)}" onclick="openChat(this)">对话</button>
       </div></td>
     </tr>`).join('');
   panel(box, `<div class="panel"><h2>商家（${merchants.length}）</h2>
@@ -1550,6 +1551,10 @@ async function setMerchant(mid, key, value) {
   } catch (e) { toast(e.message); }
 }
 async function openFine(mid, shop) {
+  if (mid && typeof mid === 'object' && mid.dataset) {
+    shop = mid.dataset.shop || '';
+    mid = mid.dataset.mid || '';
+  }
   const amount = prompt(`对「${shop}」罚款金额（元）：`, '100');
   if (amount === null) return;
   const reason = prompt('罚款原因：', '违规操作');
@@ -1769,7 +1774,7 @@ function convTableHtml(list, keyword){
       <td>${c.message_count}</td>
       <td style="max-width:280px">${hitCell}</td>
       <td>${esc(c.last_time)}</td>
-      <td><button class="btn" onclick="openConversation('${esc(c.merchant_id)}','${esc(c.user_id)}','${esc(c.user_name)}')">查看</button></td>
+      <td><button class="btn" data-mid="${esc(c.merchant_id)}" data-uid="${esc(c.user_id)}" data-uname="${esc(c.user_name)}" onclick="openConversation(this)">查看</button></td>
     </tr>`;
   }).join('');
   return `<table><thead><tr><th>商家 / 店铺</th><th>顾客</th><th>类型</th><th>消息</th><th>${keyword ? '命中内容' : '最新内容'}</th><th>时间</th><th>操作</th></tr></thead>
@@ -1855,6 +1860,11 @@ async function refreshConvTableIfOpen(){
 }
 
 async function openConversation(merchantId, userId, userName) {
+  if (merchantId && typeof merchantId === 'object' && merchantId.dataset) {
+    userName = merchantId.dataset.uname || '';
+    userId = merchantId.dataset.uid || '';
+    merchantId = merchantId.dataset.mid || '';
+  }
   convTarget = { merchantId, userId };
   openDrawer(`与 ${userName || userId} 的对话`, loadingHTML);
   document.getElementById('drawerFoot').hidden = false;
@@ -1876,7 +1886,7 @@ async function refreshConversation() {
         ? `<span class="msg-read">${m.read_user ? '已读' : '未读'}</span>` : '';
       const imgs = Array.isArray(m.images) ? m.images : [];
       const imgHtml = imgs.length
-        ? `<div class="chat-msg-imgs">${imgs.map(u => `<img src="${esc(u)}" onclick="previewLightbox('${esc(u)}')" alt="图片" />`).join('')}</div>`
+        ? `<div class="chat-msg-imgs">${imgs.map(u => `<img src="${esc(u)}" data-url="${esc(u)}" onclick="previewLightbox(this.dataset.url)" alt="图片" />`).join('')}</div>`
         : '';
       const textHtml = m.text ? esc(m.text) : (imgs.length ? '' : '');
       return `
@@ -1908,7 +1918,7 @@ async function loadChats(box) {
       <td>${c.message_count}${c.unread ? ` <span class="tag warn">未读 ${c.unread}</span>` : ''}</td>
       <td style="max-width:280px">${esc(c.last_message).slice(0, 60)}</td>
       <td>${esc(c.last_time)}</td>
-      <td><button class="btn btn-primary" onclick="openChat('${esc(c.merchant_id)}','${esc(c.merchant_name)}')">打开对话</button></td>
+      <td><button class="btn btn-primary" data-mid="${esc(c.merchant_id)}" data-shop="${esc(c.merchant_name)}" onclick="openChat(this)">打开对话</button></td>
     </tr>`).join('');
   panel(box, `<div class="panel"><h2>与商家的沟通（${chats.length}）</h2>
     
@@ -1916,6 +1926,10 @@ async function loadChats(box) {
     <tbody>${rows || '<tr><td colspan="6" class="empty">暂无商家。</td></tr>'}</tbody></table></div>`);
 }
 async function openChat(mid, shopName) {
+  if (mid && typeof mid === 'object' && mid.dataset) {
+    shopName = mid.dataset.shop || '';
+    mid = mid.dataset.mid || '';
+  }
   chatTarget = { mid, shopName };
   openDrawer(`与「${shopName}」对话`, loadingHTML);
   document.getElementById('drawerFoot').hidden = false;
@@ -1943,7 +1957,7 @@ async function refreshChat() {
         ? `<span class="msg-read">${m.read_merchant ? '已读' : '未读'}</span>` : '';
       const imgs = Array.isArray(m.images) ? m.images : [];
       const imgHtml = imgs.length
-        ? `<div class="chat-msg-imgs">${imgs.map(u => `<img src="${esc(u)}" onclick="previewLightbox('${esc(u)}')" alt="图片" />`).join('')}</div>`
+        ? `<div class="chat-msg-imgs">${imgs.map(u => `<img src="${esc(u)}" data-url="${esc(u)}" onclick="previewLightbox(this.dataset.url)" alt="图片" />`).join('')}</div>`
         : '';
       const textHtml = m.text ? esc(m.text) : (imgs.length ? '' : '');
       return `

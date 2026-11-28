@@ -28,14 +28,45 @@ from 售后 import platform as pf
 
 bp = Blueprint("platform_admin", __name__, url_prefix="/api/platform")
 
+# 前端传来的值不可信：字符串 "false" / "0" 用 bool() 会变成 True，
+# 非法整数会让 int() 抛异常变成 500。统一用下面两个函数解析，非法即 400。
+_TRUE_WORDS = ("true", "1", "yes", "on")
+_FALSE_WORDS = ("false", "0", "no", "off")
+
+def _as_bool(value):
+    """严格布尔解析：只认真正的 bool 与 true/false/1/0/yes/no/on/off，其余抛 ValueError。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_WORDS:
+            return True
+        if text in _FALSE_WORDS:
+            return False
+    raise ValueError("不是合法布尔值")
+
+def _as_int(value, default, lo, hi):
+    """严格整数解析并限定范围：空值取默认值，非法或越界抛 ValueError。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    try:
+        num = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError("不是合法整数")
+    if num < lo or num > hi:
+        raise ValueError("整数超出范围")
+    return num
+
+def _bad_param():
+    """参数不合法：固定文案，不把异常原文回给前端。"""
+    return jsonify({"ok": False, "error": "参数不合法"}), 400
+
 def _token_from_request():
+    """令牌只从请求头读取（URL / 请求体里的令牌会进日志与历史，已不支持）。"""
     auth = request.headers.get("Authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return (request.headers.get("X-Platform-Token")
-            or request.args.get("token")
-            or (request.get_json(silent=True) or {}).get("token")
-            or "")
+    return (request.headers.get("X-Platform-Token") or "").strip()
 
 def _require_admin():
     if not verify_token(_token_from_request()):
@@ -106,7 +137,10 @@ def api_platform_merchant_state(mid):
         return jsonify({"ok": False, "error": "只支持 disabled（停用）/ muted（禁言）"}), 400
 
     if key == "disabled":
-        value = bool(body.get("value"))
+        try:
+            value = _as_bool(body.get("value", False))
+        except ValueError:
+            return _bad_param()
         if value:
             # 停用前先记录「当前在售」的商品，并全部下架
             from 公共 import store as _store
@@ -128,8 +162,12 @@ def api_platform_merchant_state(mid):
             label = "已恢复账号" + (f"（已重新上架 {len(pids)} 件商品）" if pids else "")
         return jsonify({"ok": True, "state": state, "message": f"商家 {mid} {label}"})
 
-    days = int(body.get("days") or 1)
-    state = platform_state.set_merchant_muted(mid, days if bool(body.get("value")) else 0)
+    try:
+        days = _as_int(body.get("days"), 1, 1, 3650)
+        muted = _as_bool(body.get("value", False))
+    except ValueError:
+        return _bad_param()
+    state = platform_state.set_merchant_muted(mid, days if muted else 0)
     label = f"已禁言 {state['muted_days']} 天" if state["muted"] else "已解除禁言"
     return jsonify({"ok": True, "state": state, "message": f"商家 {mid} {label}"})
 
@@ -182,7 +220,10 @@ def api_platform_offline_product(pid):
     if not product:
         return jsonify({"ok": False, "error": "商品不存在"}), 404
     body = request.get_json(silent=True) or {}
-    offline = bool(body.get("offline"))
+    try:
+        offline = _as_bool(body.get("offline"))
+    except ValueError:
+        return _bad_param()
     state = platform_state.set_product_offline(pid, offline, body.get("reason"))
     msg = f"已下架商品「{product.get('name')}」" if offline else f"已恢复上架商品「{product.get('name')}」"
     return jsonify({"ok": True, "state": state, "message": msg})
@@ -387,8 +428,12 @@ def api_platform_resolve_arbitration(rid):
     if err:
         return err
     body = request.get_json(silent=True) or {}
+    try:
+        favor_user = _as_bool(body.get("favor_user", True))
+    except ValueError:
+        return _bad_param()
     ok, msg, data = resolve_arbitration(
-        rid, favor_user=bool(body.get("favor_user", True)), note=body.get("note")
+        rid, favor_user=favor_user, note=body.get("note")
     )
     return jsonify({"ok": ok, "message": msg, "arbitration": data}), (200 if ok else 400)
 
@@ -450,7 +495,11 @@ def api_platform_applications():
         return err
     from 公共.accounts import list_merchant_applications
     status = str(request.args.get("status") or "").strip() or None
-    rows = list_merchant_applications(status=status, limit=request.args.get("limit") or 200)
+    try:
+        limit = _as_int(request.args.get("limit"), 200, 1, 1000)
+    except ValueError:
+        return _bad_param()
+    rows = list_merchant_applications(status=status, limit=limit)
     return jsonify({"ok": True, "applications": rows})
 
 
@@ -484,8 +533,12 @@ def api_platform_audit_logs():
     if err:
         return err
     from .. import access_control
+    try:
+        limit = _as_int(request.args.get("limit"), 200, 1, 1000)
+    except ValueError:
+        return _bad_param()
     rows = access_control.query_audit_logs(
-        limit=request.args.get("limit") or 200,
+        limit=limit,
         role=request.args.get("role") or None,
         actor_id=request.args.get("actor_id") or None,
         path=request.args.get("path") or None,

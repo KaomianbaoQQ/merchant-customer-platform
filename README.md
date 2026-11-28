@@ -21,7 +21,6 @@
 | 双击                | 做什么                                                          |
 | ----------------- | ------------------------------------------------------------ |
 | `一键启动全部.command`  | **全部**：Dify（Docker）+ MongoDB + 后端 + 集群 + 公网隧道，再打开顾客商城 / 商家后台 / 平台管理三个页面 |
-| `启动.command`      | 只启动后端并打开统一入口页（不想开 Docker 时用）                                 |
 | `工具/公网访问.command` | 单独把顾客商城发布到公网（常驻，关窗口不断）                                      |
 
 「一键启动全部.command」做的事：Docker 没开就先拉起来 → 在 `~/dify/docker` 跑  
@@ -106,7 +105,6 @@ python3 -m venv .venv
 模块/
 ├── main.py                  唯一入口：只调用 run_server() / run_cli()
 ├── 一键启动全部.command     双击 = Dify(Docker) + 后端 + 三个页面
-├── 启动.command             双击 = 只启动后端 + 打开统一入口页
 ├── config.example.json      配置模板（复制成 config.json 后填写，config.json 不进版本库）
 ├── requirements.txt
 ├── README.md

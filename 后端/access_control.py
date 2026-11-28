@@ -73,12 +73,14 @@ def strict_user_identity():
 # ---------------------------------------------------------------- 放行名单
 
 # 这些接口必须在不登录时可访问：否则无法登录、注册、收验证码、找回密码。
+# 注意：/api/change-password 不在其中 —— 改密必须持有效令牌，
+# 匿名改密只允许走 /api/reset-password（邮箱验证码）。
 PUBLIC_API = frozenset((
     "/api/health",
     "/api/regions",
     "/api/login", "/api/logout", "/api/register",
     "/api/email/send-code", "/api/email/status",
-    "/api/change-password", "/api/reset-password",
+    "/api/reset-password",
     "/api/forgot-account", "/api/bind-email",
     "/api/merchant/login", "/api/merchant/register", "/api/merchant/logout",
     "/api/platform/login", "/api/platform/logout",
@@ -154,12 +156,16 @@ _lock = threading.Lock()
 
 
 def _raw_token():
+    """令牌只从请求头读取。
+
+    不再接受 ?token=：URL 会进浏览器历史、Referer、隧道访问日志与审计表，
+    令牌一旦落到 query 里等于长期泄露。
+    """
     auth = request.headers.get("Authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     return (request.headers.get("X-Platform-Token")
             or request.headers.get("X-Merchant-Token")
-            or request.args.get("token")
             or "").strip()
 
 
@@ -363,7 +369,24 @@ def ensure_audit_table():
         return False, str(e)
 
 
+_AUDIT_WRITES = 0
+_AUDIT_PURGE_EVERY = 500       # 每 500 次留痕顺手清理一次，避免表无限增长
+_AUDIT_KEEP_DAYS = 30
+
+
+def _purge_old_audit(cur):
+    """删除超过保留期的留痕；失败不影响主流程。"""
+    try:
+        cur.execute(
+            "DELETE FROM `audit_log` WHERE `ts` < DATE_SUB(NOW(), INTERVAL %s DAY)",
+            (_AUDIT_KEEP_DAYS,),
+        )
+    except Exception as e:
+        print(f"[access] 历史留痕清理失败（不影响请求）：{e}")
+
+
 def write_audit(status):
+    global _AUDIT_WRITES
     if not cfg("audit_enabled"):
         return
     identity = getattr(g, "access_identity", None)
@@ -390,6 +413,9 @@ def write_audit(status):
                     (getattr(g, "ip_risk", "") or "")[:255] or None,
                 ),
             )
+            _AUDIT_WRITES += 1
+            if _AUDIT_WRITES % _AUDIT_PURGE_EVERY == 0:
+                _purge_old_audit(cur)
         conn.commit()
         conn.close()
     except Exception as e:
@@ -458,16 +484,16 @@ def before():
             print(f"[ip_guard] 判定异常，按放行处理：{exc}")
             decision = None
         g.ip_risk = decision.note() if decision else ""
-        if decision and decision.action != "allow":
-            blocked = decision.action == "block"
+        # 只有硬风险（block）才拦截。challenge 需要配套的验证页，本项目没有，
+        # 若按 429 返回用户会永久卡死，因此降级为「放行 + 留痕」。
+        if decision and decision.action == "block":
             resp = jsonify({
                 "ok": False,
-                "code": "IP_BLOCKED" if blocked else "IP_CHALLENGE",
-                "error": ("来源 IP 异常，操作已被拒绝" if blocked
-                          else "来源 IP 异常，请先完成验证"),
+                "code": "IP_BLOCKED",
+                "error": "来源 IP 异常，操作已被拒绝",
                 "risk": decision.reasons,
             })
-            resp.status_code = 403 if blocked else 429
+            resp.status_code = 403
             return resp
 
     public = _is_public(path)

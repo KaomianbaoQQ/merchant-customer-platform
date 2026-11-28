@@ -6,9 +6,13 @@ services:
     container_name: poc-redis
     ports:
       - "6379:6379"
-    command: redis-server --appendonly no --maxmemory 512mb --maxmemory-policy allkeys-lru
+    environment:
+      # 口令由宿主机环境变量提供；未设置时 compose 会直接报错，避免起一个无口令的 Redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?please set REDIS_PASSWORD}
+    # 与 集群.py 的 _ensure_local_redis 口径一致：AOF + noeviction，绝不淘汰库存键
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass ${REDIS_PASSWORD:?please set REDIS_PASSWORD}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10

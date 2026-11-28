@@ -4,8 +4,15 @@
 Dify（80）、MySQL（3306）等本地服务不对外暴露。
 
 隧道请求由本机 cloudflared 转发进来，Flask 看到的 remote_addr 一律是 127.0.0.1，
-所以这里同时看代理头（Cf-Connecting-Ip / X-Forwarded-For）来判断请求是否来自公网。
+所以这里同时看代理头（Cf-Connecting-Ip 等）来判断请求是否来自公网。
+
+可信来源判定：只信 Cloudflare 边缘会覆写的 `Cf-Connecting-Ip`。
+`X-Real-Ip` / `X-Forwarded-For` 客户端可以随意伪造，默认不参与身份判定
+（限流键用它等于让攻击者每次换一个 IP）。若确实前置了会覆写 XFF 的自建
+反向代理，可在 config.json 里设 `access.trust_forwarded_for = true` 打开。
 """
+import os
+
 from flask import request
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost", ""}
@@ -46,15 +53,35 @@ PUBLIC_PATHS = (
 PRIVATE_PATHS = ("/merchant", "/platform", "/entry", "/api/merchant", "/api/platform")
 
 
+def _trust_forwarded_for():
+    """是否信任 X-Real-Ip / X-Forwarded-For（默认关闭）。"""
+    env = str(os.environ.get("KB_TRUST_XFF") or "").strip().lower()
+    if env:
+        return env not in ("false", "0", "no", "off")
+    try:
+        from 公共 import app_config
+        val = app_config.get("access.trust_forwarded_for", False)
+        if isinstance(val, str):
+            return val.strip().lower() not in ("false", "0", "no", "off", "")
+        return bool(val)
+    except Exception:
+        return False
+
+
 def client_ip():
-    """真实来访 IP：优先代理头，其次 remote_addr。"""
-    for header in ("Cf-Connecting-Ip", "X-Real-Ip"):
-        value = request.headers.get(header)
-        if value:
-            return value.strip()
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    """真实来访 IP：优先 Cloudflare 边缘头，其次 remote_addr。
+
+    注意：只有 `Cf-Connecting-Ip` 是可信的（Cloudflare 会覆写客户端自带的同名头）。
+    其余代理头默认忽略，避免「改个请求头就绕过限流/风控」。
+    """
+    cf = (request.headers.get("Cf-Connecting-Ip") or "").strip()
+    if cf:
+        return cf
+    if _trust_forwarded_for():
+        for header in ("X-Real-Ip", "X-Forwarded-For"):
+            value = request.headers.get(header)
+            if value:
+                return value.split(",")[0].strip()
     return request.remote_addr or ""
 
 

@@ -69,3 +69,15 @@ cs_dump.sql
 公网状态.json
 公网地址.txt
 后端日志.txt
+
+# ===== 运行期敏感 / 临时文件：禁止提交 =====
+# 售后/admin.json 是运行期必需的本地文件（后台账号口令），只取消跟踪，不要删除
+售后/admin.json
+# 商户后台运行期状态与锁文件（含会话/登录态）
+商户界面/platform_state.json
+商户界面/.platform_state.lock
+# 损坏自愈时留的副本，可能含真实业务数据
+*/*.corrupt.*
+# 集群状态文件的原子写备份与临时文件
+集群状态.json.bak
+*.tmp

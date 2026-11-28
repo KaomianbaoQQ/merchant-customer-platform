@@ -1004,7 +1004,7 @@
         <button type="button" class="btn btn-ghost code-btn" id="regCodeBtn" onclick="sendRegCode()">发送验证码</button>
       </div>
       <div class="modal-tip" id="regCodeTip" style="margin:2px 0 8px;min-height:0"></div>
-      <input id="regPassword" type="password" placeholder="设置密码（至少 6 位，仅字母和数字）" autocomplete="new-password">
+      <input id="regPassword" type="password" placeholder="设置密码（6-64 位，可用字母/数字/符号）" autocomplete="new-password">
       <input id="regPassword2" type="password" placeholder="再次输入密码" autocomplete="new-password">
       <input id="regAge" type="number" min="0" placeholder="年龄（选填）">
       <select id="regSex" class="reg-select">
@@ -1037,7 +1037,7 @@
         <input id="fpCode" placeholder="6 位验证码" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
         <button type="button" class="btn btn-ghost code-btn" id="fpCodeBtn" onclick="sendResetCode()">发送验证码</button>
       </div>
-      <input id="fpNew" type="password" placeholder="新密码（至少 6 位，仅字母和数字）" autocomplete="new-password">
+      <input id="fpNew" type="password" placeholder="新密码（6-64 位，可用字母/数字/符号）" autocomplete="new-password">
       <input id="fpNew2" type="password" placeholder="再次输入新密码" autocomplete="new-password">
     </div>
 
@@ -1364,7 +1364,7 @@ function renderGrid(){
   grid.innerHTML = list.map(function(p){
     const cover = productImage(p, 0);
     const img = cover
-      ? '<img class="card-img" src="' + cover + '" alt="' + escapeHtml(p.name) + '">'
+      ? '<img class="card-img" src="' + cover + '" alt="' + escapeHtml(p.name) + '" loading="lazy" decoding="async">'
       : '<div class="card-img card-img-ph">暂无图片</div>';
     return '' +
       '<article class="card" data-id="' + escapeHtml(p.id) + '" onclick="showDetail(this.dataset.id)">' +
@@ -1678,9 +1678,16 @@ async function addToCart(id, qty){
         method: 'POST', headers: authHeaders(),
         body: JSON.stringify({ product_id: id, qty: qty })
       });
-      const data = await res.json();
-      if (data.ok) cart = (data.items || []).map(function(i){ return { id: i.product_id, qty: i.qty }; });
-    } catch (e) {}
+      const data = await res.json().catch(function(){ return {}; });
+      if (!data.ok){
+        toast(data.error || data.message || '加入购物袋失败');
+        return;
+      }
+      cart = (data.items || []).map(function(i){ return { id: i.product_id, qty: i.qty }; });
+    } catch (e) {
+      toast('加入购物袋失败，请稍后重试');
+      return;
+    }
   } else {
     const item = cart.find(function(i){ return i.id === id; });
     if (item) item.qty += qty;
@@ -1764,28 +1771,31 @@ function renderCart(){
   body.innerHTML = cart.map(function(item){
     const p = findProduct(item.id);
     if (!p) return '';
+    const cover = productImage(p, 0);
+    const qty   = Number(item.qty) || 0;
+    const price = Number(p.price) || 0;
     return '' +
       '<div class="cart-item">' +
-        '<img src="' + p.img + '" alt="">' +
+        (cover ? '<img src="' + escapeHtml(cover) + '" alt="" loading="lazy" decoding="async">' : '') +
         '<div class="ci-main">' +
-          '<div class="ci-name">' + p.name + '</div>' +
-          '<div class="ci-tag">' + p.tag + '</div>' +
+          '<div class="ci-name">' + escapeHtml(p.name) + '</div>' +
+          '<div class="ci-tag">' + escapeHtml(p.tag) + '</div>' +
           '<div class="ci-row">' +
             '<div class="qty">' +
-              '<button onclick="setQty(\'' + p.id + '\',-1)" aria-label="减少">−</button>' +
-              '<span>' + item.qty + '</span>' +
-              '<button onclick="setQty(\'' + p.id + '\',1)" aria-label="增加">+</button>' +
+              '<button data-id="' + escapeHtml(p.id) + '" onclick="setQty(this.dataset.id,-1)" aria-label="减少">−</button>' +
+              '<span>' + qty + '</span>' +
+              '<button data-id="' + escapeHtml(p.id) + '" onclick="setQty(this.dataset.id,1)" aria-label="增加">+</button>' +
             '</div>' +
-            '<div class="ci-price">¥' + (p.price * item.qty).toLocaleString() + '</div>' +
+            '<div class="ci-price">¥' + (price * qty).toLocaleString() + '</div>' +
           '</div>' +
         '</div>' +
-        '<button class="ci-del" onclick="removeFromCart(\'' + p.id + '\')" aria-label="移除">×</button>' +
+        '<button class="ci-del" data-id="' + escapeHtml(p.id) + '" onclick="removeFromCart(this.dataset.id)" aria-label="移除">×</button>' +
       '</div>';
   }).join('');
 
   const total = cart.reduce(function(s, i){
     const p = findProduct(i.id);
-    return s + (p ? p.price * i.qty : 0);
+    return s + (p ? (Number(p.price) || 0) * (Number(i.qty) || 0) : 0);
   }, 0);
 
   document.getElementById('cartTotal').textContent = '¥' + total.toLocaleString();
@@ -2311,7 +2321,7 @@ function accountPasswordHtml(){
     '</div>' +
     '<div class="acc-row">' +
       '<div class="acc-field" style="max-width:320px"><label>新密码</label>' +
-        '<input id="pwdNew" type="password" placeholder="至少 6 位，仅字母和数字" autocomplete="new-password"></div>' +
+        '<input id="pwdNew" type="password" placeholder="6-64 位，可用字母/数字/符号" autocomplete="new-password"></div>' +
       '<div class="acc-field" style="max-width:320px"><label>确认新密码</label>' +
         '<input id="pwdNew2" type="password" placeholder="再次输入新密码" autocomplete="new-password"></div>' +
     '</div>' +
@@ -2803,8 +2813,8 @@ async function submitForgotPassword(){
   }
   if (!/^\d{6}$/.test(code)){ tip.classList.remove('ok'); tip.textContent = '请填写 6 位验证码'; return; }
   if (!np){ tip.classList.remove('ok'); tip.textContent = '请填写新密码'; return; }
-  if (!/^[A-Za-z0-9]{6,}$/.test(np)){
-    tip.classList.remove('ok'); tip.textContent = '密码至少 6 位，且只能包含字母和数字'; return;
+  if (!/^[\x21-\x7e\u4e00-\u9fa5]{6,64}$/.test(np)){
+    tip.classList.remove('ok'); tip.textContent = '密码需为 6-64 位，可使用字母、数字与常见符号'; return;
   }
   if (np !== np2){ tip.classList.remove('ok'); tip.textContent = '两次输入的新密码不一致'; return; }
 
@@ -2928,8 +2938,8 @@ async function doRegister(){
   if (!email){ tip.textContent = '请填写邮箱，注册必须绑定邮箱（用于验证码登录与找回账号）'; return; }
   if (!/^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$/.test(email)){ tip.textContent = '邮箱格式不正确'; return; }
   if (!/^\d{6}$/.test(code)){ tip.textContent = '请填写邮箱验证码（先点「发送验证码」）'; return; }
-  if (!/^[A-Za-z0-9]{6,}$/.test(password)){
-    tip.textContent = '密码至少 6 位，且只能包含字母和数字（不允许特殊字符）'; return;
+  if (!/^[\x21-\x7e\u4e00-\u9fa5]{6,64}$/.test(password)){
+    tip.textContent = '密码需为 6-64 位，可使用字母、数字与常见符号'; return;
   }
   if (password !== password2){ tip.textContent = '两次输入的密码不一致'; return; }
 
@@ -3062,13 +3072,14 @@ function renderPresaleList(){
     return '<div class="presale-shop">' +
       '<div class="presale-shop-head">' +
         '<span class="presale-shop-name">🏪 ' + escapeHtml(s.name) + '</span>' +
-        '<button type="button" class="presale-shop-go" onclick="startConsult(\'' + escapeHtml(s.id) + '\',\'' +
-          escapeHtml(s.name) + '\',\'\')">联系该店铺</button>' +
+        '<button type="button" class="presale-shop-go" data-sid="' + escapeHtml(s.id) +
+          '" data-name="' + escapeHtml(s.name) + '" onclick="startConsult(this)">联系该店铺</button>' +
       '</div>' +
       '<div class="presale-items">' +
         s.items.slice(0, 8).map(function(p){
-          return '<button type="button" class="presale-item" onclick="startConsult(\'' + escapeHtml(s.id) + '\',\'' +
-            escapeHtml(s.name) + '\',\'' + escapeHtml(p.id) + '\')">' +
+          return '<button type="button" class="presale-item" data-sid="' + escapeHtml(s.id) +
+            '" data-name="' + escapeHtml(s.name) + '" data-pid="' + escapeHtml(p.id) +
+            '" onclick="startConsult(this)">' +
             escapeHtml(p.name) + '</button>';
         }).join('') +
       '</div>' +
@@ -3078,8 +3089,15 @@ function renderPresaleList(){
 
 function startConsult(merchantId, merchantName, productId){
   closePresalePicker();
-  consultMerchant = { id: String(merchantId || ''), name: merchantName || '商家客服' };
-  consultProduct = productId ? (findProduct(productId) || null) : null;
+  // 由按钮 data 属性传参（避免把用户可控文本拼进 onclick 的 JS 字符串）
+  let mid = merchantId, mname = merchantName, pid = productId;
+  if (merchantId && typeof merchantId === 'object' && merchantId.dataset){
+    mid   = merchantId.dataset.sid || '';
+    mname = merchantId.dataset.name || '';
+    pid   = merchantId.dataset.pid || '';
+  }
+  consultMerchant = { id: String(mid || ''), name: mname || '商家客服' };
+  consultProduct = pid ? (findProduct(pid) || null) : null;
   consultCandidates = [];
   if (!consultMerchant.id){ toast('该店铺暂时无法联系'); return; }
   openCS('consult');
@@ -3117,6 +3135,7 @@ function openOrderMerchantCS(merchantId, merchantName, productId){
 
 /* 面板里点选要咨询的商品 */
 function pickConsultProduct(pid){
+  if (pid && typeof pid === 'object' && pid.dataset) pid = pid.dataset.pid || '';
   const hit = (consultCandidates || []).find(function(c){ return String(c.id) === String(pid); });
   consultProduct = findProduct(pid) || hit || null;
   updateCSProduct();
@@ -3198,7 +3217,7 @@ function updateCSProduct(){
       consultCandidates.map(function(c){
         const on = consultProduct && String(consultProduct.id) === String(c.id);
         return '<button type="button" class="cs-pick' + (on ? ' on' : '') +
-          '" onclick="pickConsultProduct(\'' + escapeHtml(c.id) + '\')">' + escapeHtml(c.name) + '</button>';
+          '" data-pid="' + escapeHtml(c.id) + '" onclick="pickConsultProduct(this)">' + escapeHtml(c.name) + '</button>';
       }).join('') +
       '</div>';
     return;
@@ -3431,7 +3450,8 @@ function renderCSMessages(){
     const imgs = Array.isArray(m.images) ? m.images : [];
     const imgHtml = imgs.length
       ? '<div class="cs-imgs">' + imgs.map(function(u){
-          return '<img src="' + escapeHtml(u) + '" onclick="previewImage(\'' + escapeHtml(u) + '\')" alt="图片" />';
+          return '<img src="' + escapeHtml(u) + '" data-url="' + escapeHtml(u) +
+            '" onclick="previewImage(this.dataset.url)" alt="图片" />';
         }).join('') + '</div>'
       : '';
     const textHtml = m.text ? escapeHtml(m.text) : (imgs.length ? '' : '');
@@ -3715,6 +3735,10 @@ function renderTrack(d){
   trackData = d;
   renderTrackView();
   // 前端每秒实时重算预计到达时间与物流状态
+  startTrackTimer();
+}
+
+function startTrackTimer(){
   if (trackTimer) clearInterval(trackTimer);
   trackTimer = setInterval(renderTrackView, 1000);
 }
@@ -3966,30 +3990,51 @@ function renderOrderGroup(g){
 
 async function confirmReceipt(orderIds){
   if (!orderIds || !orderIds.length) return;
+  let ok = 0;
+  const fails = [];
   for (const oid of orderIds){
     try {
-      await fetch(API_ORIGIN + '/api/orders/' + oid + '/confirm', {
+      const res = await fetch(API_ORIGIN + '/api/orders/' + oid + '/confirm', {
         method: 'POST', headers: authHeaders(),
         body: JSON.stringify({ user: currentUser })
       });
-    } catch (e) {}
+      const data = await res.json().catch(function(){ return {}; });
+      if (res.ok && data.ok !== false) ok++;
+      else fails.push(data.error || data.message || ('HTTP ' + res.status));
+    } catch (e) {
+      fails.push('网络异常');
+    }
   }
-  toast('已确认收货');
+  toast(lifecycleToastText('确认收货', ok, fails));
   loadMyOrders();
 }
 
 async function cancelOrder(orderIds){
   if (!orderIds || !orderIds.length) return;
+  let ok = 0;
+  const fails = [];
   for (const oid of orderIds){
     try {
-      await fetch(API_ORIGIN + '/api/orders/' + oid + '/cancel', {
+      const res = await fetch(API_ORIGIN + '/api/orders/' + oid + '/cancel', {
         method: 'POST', headers: authHeaders(),
         body: JSON.stringify({ user: currentUser })
       });
-    } catch (e) {}
+      const data = await res.json().catch(function(){ return {}; });
+      if (res.ok && data.ok !== false) ok++;
+      else fails.push(data.error || data.message || ('HTTP ' + res.status));
+    } catch (e) {
+      fails.push('网络异常');
+    }
   }
-  toast('订单已取消');
+  toast(lifecycleToastText('取消订单', ok, fails));
   loadMyOrders();
+}
+
+/* 按成功 / 失败单数生成提示文案，避免失败也提示成功 */
+function lifecycleToastText(action, ok, fails){
+  if (!fails.length) return action + '成功（' + ok + ' 单）';
+  if (!ok) return action + '失败：' + fails[0];
+  return ok + ' 单成功，' + fails.length + ' 单失败：' + fails[0];
 }
 
 function renderReturnCard(r){
@@ -4037,7 +4082,8 @@ function renderReturnCard(r){
     : '';
   const imgsLine = (Array.isArray(r.images) && r.images.length)
     ? '<div class="oc-meta">上传凭证：</div><div class="rt-imgs">' + r.images.map(function(u){
-        return '<img src="' + escapeHtml(u) + '" onclick="previewImage(\'' + escapeHtml(u) + '\')" alt="凭证" />';
+        return '<img src="' + escapeHtml(u) + '" data-url="' + escapeHtml(u) +
+          '" onclick="previewImage(this.dataset.url)" alt="凭证" />';
       }).join('') + '</div>'
     : '';
   const rejectLine = r.reject_reason
@@ -4274,8 +4320,26 @@ loadProducts();
 ensureRegions();   
 if (authToken) loadCart();   // 已登录：用服务端购物车覆盖本地缓存
 
+/* 页面隐藏时暂停这些 1 秒 / 轮询计时器，回到前台按需恢复 */
+const pausedTimers = { orders: false, track: false, merchant: false, afterHuman: false };
+
 document.addEventListener('visibilitychange', function(){
-  if (document.visibilityState === 'visible') loadProducts();
+  if (document.visibilityState === 'hidden'){
+    pausedTimers.orders    = !!ordersTimer;
+    pausedTimers.track     = !!trackTimer;
+    pausedTimers.merchant  = !!merchantTimer;
+    pausedTimers.afterHuman = !!afterHumanTimer;
+    if (ordersTimer){ clearInterval(ordersTimer); ordersTimer = null; }
+    if (trackTimer){ clearInterval(trackTimer); trackTimer = null; }
+    if (merchantTimer){ clearInterval(merchantTimer); merchantTimer = null; }
+    if (afterHumanTimer){ clearInterval(afterHumanTimer); afterHumanTimer = null; }
+    return;
+  }
+  loadProducts();
+  if (pausedTimers.orders) startOrdersTimer();
+  if (pausedTimers.track && trackData) startTrackTimer();
+  if (pausedTimers.merchant) startMerchantPolling();
+  if (pausedTimers.afterHuman) startAfterHumanPolling();
 });
 </script>
 <script src="i18n/core.js"></script>

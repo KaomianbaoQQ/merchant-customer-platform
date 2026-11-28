@@ -33,10 +33,11 @@ FUNNEL_HINT = "https://login.tailscale.com/f/funnel"
 
 
 def _token():
+    """令牌只从请求头读取（URL 里的令牌会进浏览器历史与访问日志）。"""
     auth = request.headers.get("Authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return (request.headers.get("X-Platform-Token") or request.args.get("token") or "").strip()
+    return (request.headers.get("X-Platform-Token") or "").strip()
 
 
 def _require_admin():
