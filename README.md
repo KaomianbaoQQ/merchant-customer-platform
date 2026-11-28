@@ -528,6 +528,8 @@ GET  /api/v2/orders/async/{id} # 查询 queued / processing / done / failed
 
 **POC 边界**：库存以 Redis 为准（MySQL `cs.sku_stock` 只做初始种子），下单成功后 Worker 调 `create_checkout_orders(..., reservation_id="poc:"+request_id)` 跳过 MySQL 行锁预占。它验证的是削峰与并行落库能力，**不是**淘宝级一致性方案。生产化还需要：MySQL 分库分表、Outbox 事务消息、幂等表持久化、消费者重放与监控告警、网关级限流、异地多活。
 
+**A + B 双节点同时计算**：A 与 B 各跑一组 Worker，加入同一 Kafka 消费组按分区分摊订单；订单仍统一落库到 A 的 MySQL，B 不接触项目源码，只接收封装好的 Worker 镜像。Worker 用 Redis `SET NX` 抢占锁（`poc:claim:<request_id>`，TTL 300 秒）防止 rebalance 时两节点重复落库。完整步骤见 `分布式/双节点计算部署说明.md`；镜像构建脚本为 `分布式/构建Worker镜像.sh`。注意双节点只提升计算并发度，MySQL 单点写入仍是吞吐上限。
+
 ### 第二台机器只跑标准中间件（不提供项目代码）
 
 B 机器只安装 Docker，运行 Kafka 与 Redis 的官方镜像；没有项目代码、`config.json`、密钥或任何业务数据。A 机器保留全部项目代码、API、Worker 和 MySQL。

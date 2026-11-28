@@ -10,10 +10,43 @@ from .配置 import settings
 from .库存 import get_redis
 
 PREFIX = "poc:status"
+CLAIM_PREFIX = "poc:claim"
 
 
 def key(request_id):
     return f"{PREFIX}:{str(request_id or '').strip()}"
+
+
+def claim(request_id, owner, ttl=300):
+    """原子抢占一条请求的处理权，供多节点 Worker 去重。
+
+    返回 True 表示抢到；False 表示已被其它节点/进程处理中。
+    锁带 TTL，Worker 崩溃后可由其他节点重新接管（at-least-once）。
+    """
+    request_id = str(request_id or "").strip()
+    if not request_id:
+        return False
+    k = f"{CLAIM_PREFIX}:{request_id}"
+    try:
+        return bool(get_redis().set(k, str(owner), nx=True, ex=max(30, int(ttl))))
+    except Exception:
+        return False
+
+
+def release_claim(request_id, owner):
+    """释放自己持有的处理权；owner 不匹配时不删，避免误放他人的锁。"""
+    request_id = str(request_id or "").strip()
+    if not request_id:
+        return False
+    k = f"{CLAIM_PREFIX}:{request_id}"
+    try:
+        r = get_redis()
+        if str(r.get(k) or "") != str(owner):
+            return False
+        r.delete(k)
+        return True
+    except Exception:
+        return False
 
 
 def set_status(request_id, status, **fields):

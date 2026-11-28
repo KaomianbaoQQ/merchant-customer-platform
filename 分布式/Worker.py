@@ -10,6 +10,8 @@ Redis 预占，不会阻塞后续消息。
 """
 import argparse
 import multiprocessing as mp
+import os
+import socket
 import sys
 import time
 
@@ -36,8 +38,12 @@ def prepare():
     return count
 
 
-def handle(payload):
-    """处理一条异步订单请求。返回处理结果字符串。"""
+def handle(payload, owner=""):
+    """处理一条异步订单请求。返回处理结果字符串。
+
+    owner 为持有抢占锁的节点标识；多节点部署时必须传入，避免 Kafka
+    rebalance 后同一 request_id 被两个节点同时落库。
+    """
     from 售后.order import create_checkout_orders
 
     rid = str(payload.get("request_id") or "").strip()
@@ -48,35 +54,44 @@ def handle(payload):
     if current and current.get("status") in ("done", "failed"):
         return "skip:already-finished"
 
-    状态.set_status(rid, "processing", user_id=str(payload.get("user", {}).get("id") or ""))
+    # 原子抢占：抢不到的节点直接跳过，不读库、不改库存。
+    if not 状态.claim(rid, owner or "local"):
+        return "skip:claimed"
 
-    ok, msg, order_ids = create_checkout_orders(
-        payload.get("items") or [],
-        payload.get("user") or {},
-        payload.get("address") or "",
-        None,
-        phone=payload.get("phone"),
-        receiver_name=payload.get("receiver_name"),
-        lines=payload.get("lines"),
-        reservation_id="poc:" + rid,
-    )
-    if ok:
-        库存.commit(rid)
-        状态.set_status(rid, "done", order_ids=order_ids, message=msg)
-        return "done:" + str(len(order_ids or []))
+    try:
+        状态.set_status(rid, "processing", user_id=str(payload.get("user", {}).get("id") or ""))
 
-    库存.release(rid)
-    状态.set_status(rid, "failed", error=msg)
-    return "failed:" + str(msg)[:120]
+        ok, msg, order_ids = create_checkout_orders(
+            payload.get("items") or [],
+            payload.get("user") or {},
+            payload.get("address") or "",
+            None,
+            phone=payload.get("phone"),
+            receiver_name=payload.get("receiver_name"),
+            lines=payload.get("lines"),
+            reservation_id="poc:" + rid,
+        )
+        if ok:
+            库存.commit(rid)
+            状态.set_status(rid, "done", order_ids=order_ids, message=msg)
+            return "done:" + str(len(order_ids or []))
+
+        库存.release(rid)
+        状态.set_status(rid, "failed", error=msg)
+        return "failed:" + str(msg)[:120]
+    finally:
+        状态.release_claim(rid, owner or "local")
 
 
-def run(worker_id):
+def run(worker_id, node_name=None):
     """单个 Worker 进程主循环。"""
     cfg = settings()
+    node = str(node_name or os.environ.get("KB_DIST_NODE_NAME") or socket.gethostname()).strip()
+    owner = f"{node}-{worker_id}"
     consumer = 消息.consumer()
     total = 0
     started = time.time()
-    print(f"[worker-{worker_id}] 已加入消费组 {cfg['consumer_group']}", flush=True)
+    print(f"[{owner}] 已加入消费组 {cfg['consumer_group']}", flush=True)
     try:
         while True:
             batches = consumer.poll(timeout_ms=int(cfg["poll_timeout_ms"]),
@@ -85,18 +100,19 @@ def run(worker_id):
                 continue
             for _tp, records in batches.items():
                 for record in records:
+                    rid = str((record.value or {}).get("request_id") or "")
                     try:
-                        result = handle(record.value)
+                        result = handle(record.value, owner=owner)
                     except Exception as exc:
                         result = "error:" + str(exc)[:120]
-                        rid = str((record.value or {}).get("request_id") or "")
                         if rid:
                             库存.release(rid)
                             状态.set_status(rid, "failed", error=result)
+                            状态.release_claim(rid, owner)
                     total += 1
                     if total % 100 == 0:
                         rate = total / max(0.001, time.time() - started)
-                        print(f"[worker-{worker_id}] 已处理 {total} 条，{rate:.1f} 条/秒", flush=True)
+                        print(f"[{owner}] 已处理 {total} 条，{rate:.1f} 条/秒", flush=True)
             consumer.commit()
     except KeyboardInterrupt:
         pass
@@ -107,12 +123,16 @@ def run(worker_id):
 def main():
     parser = argparse.ArgumentParser(description="分布式订单 POC Worker")
     parser.add_argument("--workers", type=int, default=4, help="Worker 进程数（默认 4）")
+    parser.add_argument("--node-name", type=str, default=None,
+                        help="节点标识，用于抢占锁与日志；默认取 KB_DIST_NODE_NAME 或主机名")
     args = parser.parse_args()
 
     prepare()
+    node = str(args.node_name or os.environ.get("KB_DIST_NODE_NAME") or socket.gethostname()).strip()
+    print(f"[worker] 节点标识 {node}，启动 {max(1, args.workers)} 个进程", flush=True)
     processes = []
     for i in range(max(1, args.workers)):
-        p = mp.Process(target=run, args=(i,), name=f"poc-order-worker-{i}")
+        p = mp.Process(target=run, args=(i, node), name=f"poc-order-worker-{i}")
         p.start()
         processes.append(p)
     try:
