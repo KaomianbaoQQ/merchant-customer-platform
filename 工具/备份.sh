@@ -22,7 +22,7 @@ info() { printf '\033[36m%s\033[0m\n' "$*"; }
 ok() { printf '\033[32m%s\033[0m\n' "$*"; }
 
 [[ -f "$COMPOSE_FILE" ]] || die "找不到 $COMPOSE_FILE"
-[[ -f "$ENV_FILE" ]] || die "找不到 $ENV_FILE（cp .env.docker.example .env 后填写）"
+[[ -f "$ENV_FILE" ]] || die "找不到 ${ENV_FILE}（cp .env.docker.example .env 后填写）"
 
 # 从 .env 读取库名（不把口令带到宿主机命令行）
 DB_NAME="$(grep -E '^MYSQL_DATABASE=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '"' || true)"
