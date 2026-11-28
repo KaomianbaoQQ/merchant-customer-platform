@@ -112,6 +112,8 @@ services:
       - ./商户界面:/data
       # 历史商品图片只读挂载，供老图片兜底
       - ./商品咨询:/app/商品咨询:ro
+      # 平台管理员账号只存在宿主机，不进镜像（缺失时后台会提示「账号不存在」）
+      - ./售后/admin.json:/app/售后/admin.json:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     read_only: true

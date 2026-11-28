@@ -40,16 +40,18 @@ cmd_backup() {
 
   running mysql || die "mysql 容器没在运行，先 docker compose -f $COMPOSE_FILE up -d"
 
-  info "1/3 导出 MySQL（库 $DB_NAME）…"
-  # 在容器内执行，口令不落到宿主机进程列表
+  info "1/3 导出 MySQL（库 ${DB_NAME}）…"
+  # 在容器内执行，口令不落到宿主机进程列表；
+  # \$MYSQL_ROOT_PASSWORD 由容器内的 sh 展开，$DB_NAME 在宿主机展开
   docker compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
-    'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --quick \
-      --routines --events --default-character-set=utf8mb4 --databases "'"$DB_NAME"'"' \
+    "exec mysqldump -uroot -p\"\$MYSQL_ROOT_PASSWORD\" --single-transaction --quick --routines --events --default-character-set=utf8mb4 --databases \"$DB_NAME\"" \
     | gzip -9 > "$dir/mysql_$DB_NAME.sql.gz"
   [[ -s "$dir/mysql_$DB_NAME.sql.gz" ]] || die "导出结果为空，备份失败"
 
   info "2/3 打包商户数据（商品 / 资金 / 图片 / 知识库映射）…"
-  tar -czf "$dir/data.tar.gz" -C "$PROJECT_DIR" 商户界面
+  local extras=()
+  [[ -f 售后/admin.json ]] && extras+=(售后/admin.json)   # 管理员账号，丢了就进不了后台
+  tar -czf "$dir/data.tar.gz" -C "$PROJECT_DIR" 商户界面 "${extras[@]}"
 
   info "3/3 记录清单…"
   {
@@ -83,16 +85,16 @@ latest() {
 }
 
 cmd_list() {
-  [[ -d "$BACKUP_DIR" ]] || { info "还没有备份（$BACKUP_DIR）"; return 0; }
+  [[ -d "$BACKUP_DIR" ]] || { info "还没有备份（${BACKUP_DIR}）"; return 0; }
   local found=0 d
   while IFS= read -r d; do
     [[ -n "$d" ]] || continue
     found=1
     printf '%-16s %8s  %s\n' "$(basename "$d")" \
       "$(du -sh "$d" 2>/dev/null | cut -f1)" \
-      "$(grep -c . "$d/MANIFEST.txt" 2>/dev/null || echo 0) 项清单"
+      "$( [[ -f "$d/MANIFEST.txt" ]] && wc -l < "$d/MANIFEST.txt" | tr -d ' ' || echo 0 ) 项清单"
   done < <(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -name '20*_*' | sort)
-  [[ "$found" = 1 ]] || info "还没有备份（$BACKUP_DIR）"
+  [[ "$found" = 1 ]] || info "还没有备份（${BACKUP_DIR}）"
 }
 
 cmd_verify() {
@@ -121,7 +123,7 @@ cmd_restore() {
   [[ -d "$dir" ]] || die "找不到备份：$dir"
   cmd_verify "$name" >/dev/null || die "备份校验不通过，拒绝恢复"
 
-  echo "即将用 $name 覆盖当前数据库（$DB_NAME）与 商户界面/ 数据。"
+  echo "即将用 ${name} 覆盖当前数据库（${DB_NAME}）与 商户界面/ 数据。"
   read -r -p "先自动备份当前状态，确认继续？输入 yes 继续：" ans
   [[ "$ans" == "yes" ]] || { info "已取消"; exit 0; }
 
