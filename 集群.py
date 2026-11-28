@@ -1,32 +1,37 @@
 #!/usr/bin/env python3
 """商城集群节点管理工具：让任意指定机器用一条命令加入订单计算集群。
 
-A（种子节点，只需跑一次）:
-    python 集群.py seed --advertise 100.120.133.27
+A（种子节点，一条命令）:
+    python 集群.py
 
-    # 启动后自动完成：构建/导出 Worker 镜像、创建 MySQL 账号、启动 8899 服务，
+    # 会问一句「一共部署几台电脑（含本机 A）」，然后自动完成：
+    # 构建/导出 Worker 镜像、创建 MySQL 账号、启动 8899 服务，
     # 并在终端打印其他机器要执行的那一条命令。
+    # 不想交互：python 集群.py seed --nodes 3
 
-任意机器（B / C / D ...）:
+任意机器（B / C / D ...），粘贴 A 打印的那一条，每台完全相同：
     Windows PowerShell:
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "curl.exe --noproxy * -fsSL http://100.120.133.27:8899/join.ps1 -o $env:TEMP\\kb-join.ps1; & $env:TEMP\\kb-join.ps1"
+        powershell -nop -ep bypass -c "curl.exe --noproxy * -fsSL http://100.120.133.27:8899/i.ps1 -o $env:TEMP\\i.ps1;& $env:TEMP\\i.ps1"
     macOS / Linux:
-        curl --noproxy '*' -fsSL http://100.120.133.27:8899/join.sh | sh
+        curl --noproxy '*' -fsSL http://100.120.133.27:8899/i | sh
 
-    # 两台机器都只需要这一条，不用装 Python、不用先传文件、不用手填口令。
+    # 不用装 Python、不用先传文件、不用手填口令或节点名：
+    # 节点名由 A 按到达顺序分配（B、C、D…），同一台机器重跑拿回原名。
 
 集群状态（库存/锁/订单状态/队列）全部在 A 的 Redis 上，B/C/D 只是算力，关机不影响集群。
 运维:
-    python 集群.py status --seed 100.120.133.27   # 查看在线计算节点
+    python 集群.py status --seed 100.120.133.27   # 查看在线节点与还差几台
+    python 集群.py invite                         # 重新打印加入命令
     python 集群.py middleware                     # 查看/启动 A 上的 Redis
     python 集群.py doctor --seed 100.120.133.27   # 诊断到 Redis/MySQL 的连通性
     python 集群.py stop                            # 停止本机 Worker
 
 原理:
     - seed 是纯 HTTP 服务（标准库实现，无第三方依赖），端口 8899。
-    - /env 返回节点启动所需的全部环境变量；/join.ps1、/join.sh 是自包含引导脚本。
+    - /env 返回节点启动所需的全部环境变量；/i、/i.ps1 是自包含引导脚本；
+      /slot 按来源 IP 分配节点名（幂等）。
     - 引导脚本负责：检查 Docker → 下载镜像 → docker load → 启动 Worker → 注册节点。
-    - 每个 Worker 用同一 Kafka 消费组按分区分摊；Redis SET NX 抢占锁防重复落库。
+    - 每个 Worker 用同一消费组按分区分摊；Redis SET NX 抢占锁防重复落库。
     - 节点心跳写 Redis，status 通过 seed 查询已注册节点。
 
 安全:
@@ -45,6 +50,7 @@ import socket
 import string
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -191,6 +197,64 @@ def _save_state(data):
 def _gen_password(length=20):
     alphabet = string.ascii_letters + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+# --------------------------------------------------------------------------
+# 节点命名：所有机器执行的是同一条命令，名字由种子服务按到达顺序分配
+#   A = 种子节点本身，第一台加入的叫 B，之后 C、D ...
+#   同一台机器重跑同一条命令会拿回原来的名字（按来源 IP 复用），不会越加越多
+# --------------------------------------------------------------------------
+SLOT_LETTERS = "BCDEFGHIJKLMNOPQRSTUVWXYZ"
+_SLOT_LOCK = threading.Lock()
+
+
+def _alloc_slot(ip, hostname=""):
+    with _SLOT_LOCK:
+        state = _load_state()
+        slots = state.setdefault("slots", {})
+        for name, info in slots.items():
+            if info.get("ip") == ip:
+                info["hostname"] = hostname or info.get("hostname", "")
+                info["seen_at"] = int(time.time())
+                _save_state(state)
+                return name
+        used = set(slots)
+        name = next((c for c in SLOT_LETTERS if c not in used), "")
+        if not name:
+            n = 1
+            while f"N{n}" in used:
+                n += 1
+            name = f"N{n}"
+        slots[name] = {"ip": ip, "hostname": hostname, "at": int(time.time())}
+        _save_state(state)
+        return name
+
+
+def _ask_count(default, total_machines=True):
+    """交互式问「一共几台」。非交互（管道 / 后台）时不阻塞，直接取默认值。"""
+    if not sys.stdin.isatty():
+        return default
+    tip = "一共部署几台电脑（含本机 A）" if total_machines else "几台"
+    while True:
+        try:
+            raw = input(f"\n{tip}？直接回车 = {default}：").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("", flush=True)
+            return default
+        if not raw:
+            return default
+        if raw.isdigit() and 1 <= int(raw) <= 99:
+            return int(raw)
+        print("  请输入 1-99 之间的数字，或直接回车用默认值。", flush=True)
+
+
+def _join_commands(advertise):
+    """返回 (Windows 命令, macOS/Linux 命令)。两条都指向 /i，短且可直接转发。"""
+    base = f"http://{advertise}:{SEED_PORT}"
+    win = (f'powershell -nop -ep bypass -c "curl.exe --noproxy * -fsSL {base}/i.ps1 '
+           f'-o $env:TEMP\\i.ps1;& $env:TEMP\\i.ps1"')
+    sh = f"curl --noproxy '*' -fsSL {base}/i | sh"
+    return win, sh
 
 
 def _mysql_exec(sql_text):
@@ -376,7 +440,16 @@ GROUP=$(get KB_DIST_CONSUMER_GROUP)
 if [ -z "$DB_PASS" ]; then DB_PASS="${KB_DB_PASSWORD:-}"; fi
 [ -n "$DB_PASS" ] || die "缺少数据库口令，请设置环境变量 KB_DB_PASSWORD 后重试"
 
-NODE="${KB_NODE_NAME:-$(hostname 2>/dev/null || echo node)}"
+# 节点名：优先环境变量，否则向种子服务申请（同一台机器重跑会拿回原来的名字）
+NODE="${KB_NODE_NAME:-}"
+if [ -z "$NODE" ]; then
+  HN=$(hostname 2>/dev/null | tr -d '"\\' || echo unknown)
+  SLOT=$(curl --noproxy '*' -fsS -X POST "$SEED/slot" -H 'Content-Type: application/json' \
+         -d "{\"hostname\":\"$HN\"}" 2>/dev/null \
+         | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
+  NODE="$SLOT"
+fi
+[ -n "$NODE" ] || NODE=$(hostname 2>/dev/null || echo node)
 WORKERS="${KB_DIST_WORKERS:-4}"
 say "节点=$NODE 进程=$WORKERS MySQL=$DB_HOST Redis=$REDIS_URL"
 
@@ -506,6 +579,15 @@ if (-not $dbPass) { $dbPass = $env:KB_DB_PASSWORD }
 if (-not $dbPass) { Fail '缺少数据库口令，请先设置环境变量 KB_DB_PASSWORD 再运行' }
 
 $nodeName = $env:KB_NODE_NAME
+if (-not $nodeName) {
+    try {
+        $slotBody = @{ hostname = $env:COMPUTERNAME } | ConvertTo-Json -Compress
+        $slot = Invoke-RestMethod -Method Post -Uri "$Seed/slot" -UseBasicParsing -TimeoutSec 20 `
+            -ContentType 'application/json; charset=utf-8' `
+            -Body ([Text.Encoding]::UTF8.GetBytes($slotBody))
+        $nodeName = $slot.name
+    } catch { }
+}
 if (-not $nodeName) { $nodeName = $env:COMPUTERNAME }
 $workers = $env:KB_DIST_WORKERS
 if (-not $workers) { $workers = '4' }
@@ -722,10 +804,10 @@ def _make_handler(ctx):
                 self._send(200, ctx.config())
             elif path == "/env":
                 self._send(200, ctx.env_text(), ctype="text/plain; charset=utf-8")
-            elif path == "/join.sh":
+            elif path in ("/join.sh", "/i"):
                 self._script(JOIN_SH.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}")
                              .replace("__PROBE_B64__", PROBE_B64))
-            elif path == "/join.ps1":
+            elif path in ("/join.ps1", "/i.ps1"):
                 self._script(JOIN_PS1.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}")
                              .replace("__PROBE_B64__", PROBE_B64), bom=True)
             elif path == "/image":
@@ -739,12 +821,26 @@ def _make_handler(ctx):
                 with IMAGE_TAR.open("rb") as f:
                     shutil.copyfileobj(f, self.wfile)
             elif path == "/nodes":
-                self._send(200, _load_state().get("nodes", {}))
+                st = _load_state()
+                self._send(200, {"expect": int(st.get("expect") or 0),
+                                 "seed": st.get("seed") or ctx.advertise,
+                                 "nodes": st.get("nodes", {}),
+                                 "slots": st.get("slots", {})})
             else:
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
+            if path == "/slot":
+                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    info = json.loads(self.rfile.read(length) or b"{}")
+                except Exception:
+                    info = {}
+                name = _alloc_slot(self.client_address[0], str(info.get("hostname") or ""))
+                _log(f"分配节点名 {name}（{self.client_address[0]}）")
+                self._send(200, {"ok": True, "name": name})
+                return
             if path != "/nodes":
                 self._send(404, {"error": "not found"})
                 return
@@ -770,6 +866,29 @@ def _make_handler(ctx):
     return Handler
 
 
+def _print_invite(advertise, total, online=None):
+    """打印「发给其他机器的那一条命令」。所有机器共用同一条，节点名自动分配。"""
+    win, sh = _join_commands(advertise)
+    others = max(total - 1, 0)
+    print("", flush=True)
+    if others == 0:
+        print("========== 本次只部署本机 A，不需要发给别的电脑 ==========", flush=True)
+        print("以后要加机器：python 集群.py invite", flush=True)
+        print("==========================================================", flush=True)
+        return
+    head = f"========== 另外 {others} 台，每台执行一次（命令完全相同）=========="
+    print(head, flush=True)
+    print(f"Windows PowerShell:\n  {win}", flush=True)
+    print(f"macOS / Linux:\n  {sh}", flush=True)
+    print("", flush=True)
+    if online is not None:
+        print(f"当前在线 {online} / 预期 {total} 台（含 A）", flush=True)
+    print("节点名由 A 按到达顺序自动分配（B、C、D…），对方不用填 IP、口令或名字。", flush=True)
+    print("查看进度：python 集群.py status", flush=True)
+    print("=" * 60, flush=True)
+    print("", flush=True)
+
+
 def cmd_seed(args):
     if not _docker_ok():
         raise RuntimeError("seed 节点需要 docker 以构建 Worker 镜像")
@@ -777,6 +896,14 @@ def cmd_seed(args):
     advertise = args.advertise or _advertise_ip()
     mysql_host = args.mysql_host or advertise
     state = _load_state()
+
+    # 先问台数，再干重活：构建/导出镜像要好几分钟，别让人干等
+    total = args.nodes or _ask_count(int(state.get("expect") or 2))
+    total = max(1, min(int(total), 99))
+    if total > 1:
+        _log(f"本次计划 {total} 台（含本机 A），稍后给出另外 {total - 1} 台要执行的命令")
+    else:
+        _log("本次只部署本机 A（之后可用 python 集群.py invite 再拉机器）")
 
     # 口令：显式指定 > 复用上次生成 > 新生成
     if args.db_password:
@@ -841,25 +968,18 @@ def cmd_seed(args):
     state["allow_host"] = args.allow_host
     state["redis_url"] = redis_url
     state["backend"] = backend
+    state["expect"] = total
     state["updated_at"] = int(time.time())
     _save_state(state)
 
     server = http.server.ThreadingHTTPServer(("0.0.0.0", SEED_PORT), _make_handler(ctx))
     base = f"http://{advertise}:{SEED_PORT}"
-    print("", flush=True)
     _log(f"集群状态：Redis {redis_url}（在 A 上，B 关机不影响）")
     _log(f"种子服务已启动：{base}（Ctrl+C 停止，已加入的节点不受影响）")
-    print("\n========== 其他机器只需执行这一条命令 ==========", flush=True)
-    print(f"Windows PowerShell（已带 --noproxy，挂梯子也能用）:\n"
-          f"  powershell -NoProfile -ExecutionPolicy Bypass -Command "
-          f"\"curl.exe --noproxy * -fsSL {base}/join.ps1 -o $env:TEMP\\kb-join.ps1; "
-          f"& $env:TEMP\\kb-join.ps1\"", flush=True)
-    print(f"macOS / Linux:\n  curl --noproxy '*' -fsSL {base}/join.sh | sh", flush=True)
-    print(f"查看节点：python 集群.py status --seed {advertise}", flush=True)
+    _print_invite(advertise, total)
     if ctx.share_password:
-        print("\n提示：/env 会下发数据库口令，仅供 Tailnet 内部使用；"
+        print("提示：/env 会下发数据库口令，仅供 Tailnet 内部使用；"
               "如需更严格请用 --no-share-password 重启 seed。", flush=True)
-    print("==============================================\n", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -961,6 +1081,15 @@ def cmd_join(args):
         raise RuntimeError("本机未找到 docker，无法加入计算集群")
     base = f"http://{args.seed}:{SEED_PORT}"
     _log(f"连接种子节点 {base}")
+    if not args.name:
+        try:
+            info = _http_post(base + "/slot", {"hostname": socket.gethostname()})
+            args.name = str(info.get("name") or "")
+        except Exception:
+            args.name = ""
+        if not args.name:
+            args.name = socket.gethostname()
+        _log(f"本节点名由种子分配：{args.name}")
     env = _env_from_seed(base)
     for k in ("KB_IMAGE", "KB_DB_HOST", "KB_DIST_REDIS_URL"):
         if k not in env:
@@ -1131,17 +1260,49 @@ def cmd_doctor(args):
 def cmd_status(args):
     base = f"http://{args.seed}:{SEED_PORT}"
     try:
-        nodes = json.loads(_http_get(base + "/nodes").decode("utf-8"))
+        raw = json.loads(_http_get(base + "/nodes").decode("utf-8"))
     except Exception:
         raise RuntimeError(f"连不上种子服务 {base}：请确认 A 上 seed 仍在运行、Tailscale 已连接")
-    if not nodes:
-        _log("暂无已注册节点")
-        return
+    # 兼容旧格式（直接返回节点字典）
+    nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
+    expect = raw.get("expect", 0) if isinstance(raw, dict) else 0
+    online = len(nodes)
+    if expect:
+        _log(f"在线 {online + 1} / 预期 {expect} 台（含种子 A）")
+    else:
+        _log(f"在线 {online + 1} 台（含种子 A）")
     _log(f"{'节点':<12} {'进程数':<8} {'来源IP':<16} {'注册时间'}")
+    _log(f"{'A(种子)':<12} {'-':<8} {args.seed:<16} -")
     for name, info in sorted(nodes.items()):
         ts = info.get("joined_at") or 0
         stamp = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "-"
         _log(f"{name:<12} {str(info.get('workers', '-')):<8} {info.get('ip', '-'):<16} {stamp}")
+    if expect and online + 1 < expect:
+        _log(f"还差 {expect - online - 1} 台：把 python 集群.py invite 给出的命令发给它执行即可")
+
+
+def cmd_invite(args):
+    """随时重新打印「发给其他机器的那一条命令」。"""
+    state = _load_state()
+    advertise = args.advertise or state.get("seed") or _advertise_ip()
+    total = int(args.nodes or state.get("expect") or 0)
+    if total <= 0:
+        total = _ask_count(2)
+        state = _load_state()
+        state["expect"] = total
+        _save_state(state)
+        _log(f"已记录：本次共 {total} 台（含本机 A）")
+    online = None
+    try:
+        raw = json.loads(_http_get(f"http://{advertise}:{SEED_PORT}/nodes", timeout=5).decode("utf-8"))
+        nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
+        online = len(nodes) + 1
+    except Exception:
+        _log(f"种子服务 http://{advertise}:{SEED_PORT} 当前不可达，"
+             f"命令仍可用，但需要先在 A 上运行 python 集群.py seed")
+    if online is not None and online > total:
+        total = online
+    _print_invite(advertise, total, online)
 
 
 def cmd_middleware(args):
@@ -1182,12 +1343,14 @@ def cmd_stop(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="商城集群节点管理工具")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p = argparse.ArgumentParser(description="商城集群节点管理工具（直接运行 = 部署 A 并打印其他机器的加入命令）")
+    sub = p.add_subparsers(dest="cmd")
 
     sp = sub.add_parser("seed", help="启动种子节点服务（A 运行一次）")
     sp.add_argument("--advertise", default="", help="对外公布的种子 IP（默认自动取 Tailscale 地址）")
     sp.add_argument("--db-password", default="", help="数据库口令；不填则自动生成并复用")
+    sp.add_argument("--nodes", type=int, default=0,
+                    help="一共几台机器（含本机 A）；不填则交互询问")
     sp.add_argument("--mysql-host", default="", help="MySQL 对外地址，默认同 --advertise")
     sp.add_argument("--allow-host", default=DEFAULT_ALLOW_HOST,
                     help="MySQL 账号允许的来源网段，默认覆盖整个 Tailnet（100 网段）")
@@ -1200,6 +1363,11 @@ def main():
     sp.add_argument("--no-share-password", action="store_true",
                     help="不通过 /env 下发口令（节点需自行设置 KB_DB_PASSWORD）")
     sp.set_defaults(func=cmd_seed)
+
+    sp = sub.add_parser("invite", help="重新打印发给其他机器的那一条命令")
+    sp.add_argument("--advertise", default="", help="种子 IP（默认取 集群状态.json 里记录的）")
+    sp.add_argument("--nodes", type=int, default=0, help="一共几台机器（含 A）")
+    sp.set_defaults(func=cmd_invite)
 
     sp = sub.add_parser("join", help="加入集群（本机有 Python 时使用）")
     sp.add_argument("--seed", required=True, help="种子节点 IP")
@@ -1225,9 +1393,16 @@ def main():
     sp = sub.add_parser("stop", help="停止本机 Worker")
     sp.set_defaults(func=cmd_stop)
 
-    args = p.parse_args()
+    argv = sys.argv[1:]
+    known = {"seed", "invite", "join", "doctor", "status", "middleware", "stop"}
+    if argv and argv[0] not in known and argv[0] not in ("-h", "--help"):
+        # 不带子命令 = 一条命令完成部署（Homebrew 式），其余参数透传给 seed
+        argv = ["seed"] + argv
+    elif not argv:
+        argv = ["seed"]
+    args = p.parse_args(argv)
     if getattr(args, "name", None) == "":
-        args.name = socket.gethostname()
+        args.name = ""
     try:
         args.func(args)
     except Exception as exc:

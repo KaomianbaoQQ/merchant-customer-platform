@@ -536,18 +536,18 @@ GET  /api/v2/orders/async/{id} # 查询 queued / processing / done / failed
 
 **POC 边界**：库存以 Redis 为准（MySQL `cs.sku_stock` 只做初始种子），下单成功后 Worker 调 `create_checkout_orders(..., reservation_id="poc:"+request_id)` 跳过 MySQL 行锁预占。它验证的是削峰与并行落库能力，**不是**淘宝级一致性方案。生产化还需要：MySQL 分库分表、Outbox 事务消息、幂等表持久化、消费者重放与监控告警、网关级限流、异地多活。
 
-**任意机器一条命令加入计算集群**：A 只需运行一次 `python 集群.py seed`（自动取 Tailscale 地址、构建并导出镜像、创建 MySQL 账号、启动 8899 种子服务，并打印其他机器要执行的那一条命令）。B/C/D 等任意机器不用装 Python、不用先接收文件，直接执行：
+**任意机器一条命令加入计算集群**：A 上直接运行 `python 集群.py`（不带子命令即可），它会问一句「一共部署几台电脑」，然后自动取 Tailscale 地址、构建并导出镜像、创建 MySQL 账号、启动 8899 种子服务，并打印其他机器要执行的那**一条命令**。B/C/D 等任意机器不用装 Python、不用先接收文件，把那条命令粘进去就行：
 
 ```powershell
-# Windows
-powershell -NoProfile -ExecutionPolicy Bypass -Command "curl.exe --noproxy * -fsSL http://<A的IP>:8899/join.ps1 -o $env:TEMP\kb-join.ps1; & $env:TEMP\kb-join.ps1"
+# Windows（A 会直接打印这一行）
+powershell -nop -ep bypass -c "curl.exe --noproxy * -fsSL http://<A的IP>:8899/i.ps1 -o $env:TEMP\i.ps1;& $env:TEMP\i.ps1"
 ```
 ```bash
 # macOS / Linux
-curl --noproxy '*' -fsSL http://<A的IP>:8899/join.sh | sh
+curl --noproxy '*' -fsSL http://<A的IP>:8899/i | sh
 ```
 
-引导脚本自动完成：识别容器运行时（docker/podman/nerdctl）→ 拉取集群参数 → 下载并加载镜像 → **容器出网自检** → 启动 Worker 容器 → 注册节点 → 打印日志。命令带 `--noproxy`，挂梯子也能用；若梯子 TUN 吞掉容器流量，自检会在启动前发现并自动切换 `--network host`（也可用 `--net host|bridge` 手动指定），两种网络都不通时才报错并打印该改的防火墙/规则。`python 集群.py doctor --seed <A的IP>` 可分层诊断宿主机与容器到 Redis/MySQL 的连通性。需要容器运行时是硬条件——鸿蒙/iOS/Android 手机平板跑不了容器，不能当计算节点。`python 集群.py status --seed <A的IP>` 查看已注册节点。完整说明见 `集群使用说明.md`。
+所有机器执行的是**同一条命令**：节点名由 A 按到达顺序自动分配（B、C、D…，同机重跑按来源 IP 复用，不会越加越多），口令随 `/env` 下发，不用填 IP、名字或密码。引导脚本自动完成：识别容器运行时（docker/podman/nerdctl）→ 拉取集群参数并申请节点名 → 下载并加载镜像 → **容器出网自检** → 启动 Worker 容器 → 注册节点 → 打印日志。命令带 `--noproxy`，挂梯子也能用；若梯子 TUN 吞掉容器流量，自检会在启动前发现并自动切换 `--network host`（也可用 `--net host|bridge` 手动指定），两种网络都不通时才报错并打印该改的防火墙/规则。`python 集群.py doctor --seed <A的IP>` 可分层诊断宿主机与容器到 Redis/MySQL 的连通性。需要容器运行时是硬条件——鸿蒙/iOS/Android 手机平板跑不了容器，不能当计算节点。`python 集群.py status --seed <A的IP>` 显示「在线 N / 预期 M 台」和还差几台，`python 集群.py invite` 可随时重新打印加入命令。完整说明见 `集群使用说明.md`。
 
 底层机制：各节点 Worker 加入同一消费组分摊订单；订单统一落库到 A 的 MySQL；Worker 用 Redis `SET NX` 抢占锁（`poc:claim:<request_id>`，TTL 300 秒）防止重平衡时重复落库；每 30 秒上报心跳供 status 查询。节点崩溃后未确认的消息 60 秒后由其他节点 `XAUTOCLAIM` 接管。手工部署原理见 `分布式/双节点计算部署说明.md`，镜像构建脚本为 `分布式/构建Worker镜像.sh`。注意这只提升计算并发度，MySQL 单点写入仍是吞吐上限。
 
