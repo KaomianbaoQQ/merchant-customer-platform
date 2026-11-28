@@ -14,12 +14,16 @@ A（种子节点，一条命令）:
     # 并在终端打印其他机器要执行的那一条命令。
     # 不想交互：./集群 --nodes 3
 
-任意机器（B / C / D ...），粘贴 A 打印的那一条，每台完全相同：
-    Windows PowerShell:
-        powershell -nop -ep bypass -c "curl.exe --noproxy * -fsSL http://100.120.133.27:8899/i.ps1 -o $env:TEMP\\i.ps1;& $env:TEMP\\i.ps1"
+任意机器（B / C / D ...），粘贴 A 打印的那两行，每台完全相同：
+    Windows（PowerShell 或 CMD 都行）:
+        curl.exe --noproxy * -fsSL --connect-timeout 5 http://100.120.133.27:8899/i.cmd -o C:\\Users\\Public\\kb-join.cmd
+        C:\\Users\\Public\\kb-join.cmd
     macOS / Linux:
         curl --noproxy '*' -fsSL http://100.120.133.27:8899/i | sh
 
+    # Windows 走 .cmd 而不是直接给 powershell 语句：.cmd 由 cmd.exe 解释、
+    # PowerShell 里也能直接执行，所以不存在「我在哪个窗口」的问题，也不会
+    # 因为把两种语法一起复制而踩 `&&` 在 PowerShell 5.1 非法。
     # 不用装 Python、不用先传文件、不用手填口令或节点名：
     # 节点名由 A 按到达顺序分配（B、C、D…），同一台机器重跑拿回原名。
 
@@ -37,8 +41,8 @@ A（种子节点，一条命令）:
       没开就自己开（macOS 用 open -g，不抢焦点；Linux 用 systemctl；
       Windows 用 net start / 直接拉 exe），起不来才提示要手工执行的那一条。
     - seed 是纯 HTTP 服务（标准库实现，无第三方依赖），端口 8899。
-    - /env 返回节点启动所需的全部环境变量；/i、/i.ps1 是自包含引导脚本；
-      /slot 按来源 IP 分配节点名（幂等）。
+    - /env 返回节点启动所需的全部环境变量；/i、/i.ps1、/i.cmd 是自包含引导脚本
+      （/i.cmd 给 Windows，跨 PowerShell/CMD）；/slot 按来源 IP 分配节点名（幂等）。
     - 引导脚本负责：检查 Docker → 下载镜像 → docker load → 启动 Worker → 注册节点。
     - A 自己也会跑一个 Worker 容器（节点名 A），与本机 seed 同生共死由 down 统一停。
     - 每个 Worker 用同一消费组按分区分摊；Redis SET NX 抢占锁防重复落库。
@@ -592,40 +596,23 @@ def _ask_count(default, total_machines=True):
 
 
 def _join_commands(advertise):
-    """返回 (PowerShell 多行块, CMD 一行, macOS/Linux 一行)。
+    """返回 (Windows 两行, macOS/Linux 一行)。
 
-    Windows 部分刻意做成「自带自愈」的多行块：
-      - 不再用 `powershell -c "..."` 包裹。在 PowerShell 窗口里执行它时，外层会
-        先把 $LASTEXITCODE / $env:TEMP 展开成空串，引号边界崩塌，后半句会被当成
-        独立命令执行（CommandNotFoundException）。
-      - 连不上 A 时自动启动本机 Tailscale 并轮询重试，用户不必先排查网络。
-      - 全部 ASCII，避免中文在 GBK 控制台下的编码问题。
+    Windows 走 /i.cmd：`.cmd` 由 cmd.exe 解释，PowerShell 里也能直接执行，
+    所以同一段命令在蓝色窗口和黑色窗口都能跑。
+
+    之前同时打印「PowerShell 块」和「CMD 一行」，用户自然全选复制，
+    而 `&&` 在 PowerShell 5.1 里非法，于是报
+    `The token '&&' is not a valid statement separator`。
+    现在只保留一种写法，不存在混粘的可能。
     """
-    ps = "\n".join([
-        f"$h='{advertise}'; $p={SEED_PORT}; $ok=$false",
-        "try { $c=New-Object Net.Sockets.TcpClient; $ok=$c.ConnectAsync($h,$p).Wait(3000); $c.Close() } catch {}",
-        "if (-not $ok) {",
-        '  Write-Host "[KB] A not reachable, starting Tailscale ..." -ForegroundColor Yellow',
-        '  $exe="$env:ProgramFiles\\Tailscale\\tailscale-ipn.exe"',
-        "  if (Test-Path $exe) { Start-Process $exe -ErrorAction SilentlyContinue }",
-        "  for ($i=0; $i -lt 8 -and -not $ok; $i++) { Start-Sleep 2;",
-        "    try { $c=New-Object Net.Sockets.TcpClient; $ok=$c.ConnectAsync($h,$p).Wait(2000); $c.Close() } catch {} }",
-        "}",
-        'if ($ok) { curl.exe --noproxy * -fsSL --connect-timeout 10 "http://$h`:$p/i.ps1" -o "$env:TEMP\\kb-join.ps1"',
-        '  if ($LASTEXITCODE -eq 0) { powershell -nop -ep bypass -File "$env:TEMP\\kb-join.ps1" }',
-        "  else { Write-Host '[KB] download failed - run the same command again' -ForegroundColor Yellow } }",
-        'else { Write-Host "[KB] still cannot reach A ($h`:$p)" -ForegroundColor Red',
-        "  Write-Host '  1) Tailscale installed + Connected on this PC (tray icon; sign in if asked)'",
-        "  Write-Host '  2) if a VPN/proxy TUN is on, add 100.64.0.0/10 to its direct list'",
-        "  Write-Host '  3) on A: run the cluster command, then cluster status' }",
-    ])
     base = f"http://{advertise}:{SEED_PORT}"
-    cmd = (f'curl.exe --noproxy * -fsSL --connect-timeout 5 {base}/i.ps1 '
-           f'-o "%TEMP%\\kb-join.ps1" && '
-           f'powershell -nop -ep bypass -File "%TEMP%\\kb-join.ps1"')
+    win = (f'curl.exe --noproxy * -fsSL --connect-timeout 5 {base}/i.cmd '
+           f'-o C:\\Users\\Public\\kb-join.cmd\n'
+           f'C:\\Users\\Public\\kb-join.cmd')
     sh = (f"curl --noproxy '*' -fsSL --connect-timeout 5 {base}/i "
           f"-o /tmp/kb-join.sh && sh /tmp/kb-join.sh")
-    return ps, cmd, sh
+    return win, sh
 
 
 def _mysql_exec(sql_text):
@@ -1092,6 +1079,47 @@ Info '停止本机计算：docker rm -f kb-order-worker'
 """
 
 
+# Windows 通用入口：.cmd 由 cmd.exe 解释，PowerShell 里也能直接执行，
+# 所以同一段命令在蓝窗口/黑窗口都能跑。全 ASCII，避免代码页 936 乱码。
+JOIN_CMD = r"""@echo off
+setlocal
+title KB cluster join
+set "H=__ADVERTISE__"
+set "P=__PORT__"
+set "F=%TEMP%\kb-join.ps1"
+echo [KB] checking A (%H%:%P%) ...
+call :probe
+if not errorlevel 1 goto download
+echo [KB] A not reachable, starting Tailscale ...
+if exist "%ProgramFiles%\Tailscale\tailscale-ipn.exe" start "" "%ProgramFiles%\Tailscale\tailscale-ipn.exe"
+set /a N=0
+:retry
+set /a N+=1
+if %N% gtr 8 goto giveup
+ping -n 3 127.0.0.1 >nul
+call :probe
+if errorlevel 1 goto retry
+:download
+echo [KB] downloading join script ...
+curl.exe --noproxy * -fsSL --connect-timeout 10 "http://%H%:%P%/i.ps1" -o "%F%"
+if errorlevel 1 goto dlfail
+powershell -nop -ep bypass -File "%F%"
+exit /b %errorlevel%
+:dlfail
+echo [KB] download failed - run the same command again
+exit /b 1
+:probe
+powershell -nop -ep bypass -Command "try{$c=New-Object Net.Sockets.TcpClient;if(-not $c.ConnectAsync('%H%',%P%).Wait(2500)){exit 1};$c.Close();exit 0}catch{exit 1}"
+exit /b %errorlevel%
+:giveup
+echo [KB] still cannot reach A (%H%:%P%)
+echo   1^) Tailscale installed + Connected on this PC ^(tray icon^)
+echo   2^) if a VPN/proxy TUN is on, add 100.64.0.0/10 to its direct list
+echo   3^) on A: run the cluster command, then cluster status
+exit /b 1
+"""
+
+
 def _advertise_ip():
     """未显式指定时，自动取本机 Tailscale 地址。"""
     try:
@@ -1202,6 +1230,9 @@ def _make_handler(ctx):
             elif path in ("/join.ps1", "/i.ps1"):
                 self._script(JOIN_PS1.replace("__SEED__", f"http://{ctx.advertise}:{SEED_PORT}")
                              .replace("__PROBE_B64__", PROBE_B64), bom=True)
+            elif path in ("/join.cmd", "/i.cmd"):
+                self._script(JOIN_CMD.replace("__ADVERTISE__", ctx.advertise)
+                             .replace("__PORT__", str(SEED_PORT)))
             elif path == "/image":
                 if not IMAGE_TAR.exists():
                     self._send(404, {"error": "镜像文件不存在，请先在 A 执行 seed 导出"})
@@ -1260,7 +1291,7 @@ def _make_handler(ctx):
 
 def _print_invite(advertise, total, online=None):
     """打印「发给其他机器的那一条命令」。所有机器共用同一条，节点名自动分配。"""
-    ps, cmd, sh = _join_commands(advertise)
+    win, sh = _join_commands(advertise)
     others = max(total - 1, 0)
     print("", flush=True)
     if others == 0:
@@ -1270,9 +1301,8 @@ def _print_invite(advertise, total, online=None):
         return
     head = f"========== 另外 {others} 台，每台执行一次（命令完全相同）=========="
     print(head, flush=True)
-    ps_block = "\n".join("  " + ln for ln in ps.splitlines())
-    print(f"Windows PowerShell（蓝色窗口，整段复制粘贴，连不上会自动拉起 Tailscale）:\n{ps_block}", flush=True)
-    print(f"Windows CMD（黑色窗口，一行）:\n  {cmd}", flush=True)
+    win_block = "\n".join("  " + ln for ln in win.splitlines())
+    print(f"Windows（PowerShell 或 CMD 都行，两行依次粘贴，连不上会自动拉起 Tailscale）:\n{win_block}", flush=True)
     print(f"macOS / Linux:\n  {sh}", flush=True)
     print("", flush=True)
     if online is not None:
