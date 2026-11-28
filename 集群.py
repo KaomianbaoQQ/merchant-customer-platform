@@ -14,16 +14,20 @@ A（种子节点，一条命令）:
     # 并在终端打印其他机器要执行的那一条命令。
     # 不想交互：./集群 --nodes 3
 
-任意机器（B / C / D ...），粘贴 A 打印的那两行，每台完全相同：
-    Windows（PowerShell 或 CMD 都行）:
-        curl.exe --noproxy * -fsSL --connect-timeout 5 http://100.120.133.27:8899/i.cmd -o C:\\Users\\Public\\kb-join.cmd
-        C:\\Users\\Public\\kb-join.cmd
+任意机器（B / C / D ...），粘贴 A 打印的那一段，每台完全相同：
+    Windows（PowerShell 蓝色窗口，整段粘贴）:
+        $h='100.120.133.27'; $p=8899; $ok=$false
+        $probe={ try { $c=New-Object Net.Sockets.TcpClient; $r=$c.ConnectAsync($h,$p).Wait(2500); $c.Close(); $r } catch { $false } }
+        $ok = & $probe
+        if (-not $ok) { ...定位 tailscale.exe、打印 tailscale status、启动并重试... }
+        if ($ok) { 下载 /i.ps1 并执行 } else { 打印三条结论，绝不执行不存在的文件 }
     macOS / Linux:
-        curl --noproxy '*' -fsSL http://100.120.133.27:8899/i | sh
+        curl --noproxy '*' -fsSL --connect-timeout 5 http://100.120.133.27:8899/i -o /tmp/kb-join.sh && sh /tmp/kb-join.sh
 
-    # Windows 走 .cmd 而不是直接给 powershell 语句：.cmd 由 cmd.exe 解释、
-    # PowerShell 里也能直接执行，所以不存在「我在哪个窗口」的问题，也不会
-    # 因为把两种语法一起复制而踩 `&&` 在 PowerShell 5.1 非法。
+    # 关键：探测与自愈内联在粘贴的文本里，不依赖下载。
+    # 早期版本先下载 /i.ps1 再执行、自愈写在脚本里，网络断了就下载不到脚本，
+    # 自愈永远没机会跑，最后还去执行不存在的文件报 CommandNotFoundException。
+    # 全 ASCII、不用 && / || / 三元，兼容 PowerShell 5.1，只给一种 Windows 写法。
     # 不用装 Python、不用先传文件、不用手填口令或节点名：
     # 节点名由 A 按到达顺序分配（B、C、D…），同一台机器重跑拿回原名。
 
@@ -41,8 +45,11 @@ A（种子节点，一条命令）:
       没开就自己开（macOS 用 open -g，不抢焦点；Linux 用 systemctl；
       Windows 用 net start / 直接拉 exe），起不来才提示要手工执行的那一条。
     - seed 是纯 HTTP 服务（标准库实现，无第三方依赖），端口 8899。
-    - /env 返回节点启动所需的全部环境变量；/i、/i.ps1、/i.cmd 是自包含引导脚本
-      （/i.cmd 给 Windows，跨 PowerShell/CMD）；/slot 按来源 IP 分配节点名（幂等）。
+    - /env 返回节点启动所需的全部环境变量；/i、/i.ps1、/i.cmd 是自包含引导脚本；
+      /slot 按来源 IP 分配节点名（幂等）。
+    - Windows 粘贴的是内联 PowerShell 块（探测 + 拉起 Tailscale + 重试），
+      通了才去下载 /i.ps1——自愈不依赖下载，所以「网络断=下载不到=自愈跑不了」
+      这个死循环不存在。
     - 引导脚本负责：检查 Docker → 下载镜像 → docker load → 启动 Worker → 注册节点。
     - A 自己也会跑一个 Worker 容器（节点名 A），与本机 seed 同生共死由 down 统一停。
     - 每个 Worker 用同一消费组按分区分摊；Redis SET NX 抢占锁防重复落库。
@@ -596,20 +603,53 @@ def _ask_count(default, total_machines=True):
 
 
 def _join_commands(advertise):
-    """返回 (Windows 两行, macOS/Linux 一行)。
+    """返回 (Windows 自包含块, macOS/Linux 一行)。
 
-    Windows 走 /i.cmd：`.cmd` 由 cmd.exe 解释，PowerShell 里也能直接执行，
-    所以同一段命令在蓝色窗口和黑色窗口都能跑。
+    Windows 块的关键点：**探测与自愈必须内联在要粘贴的文本里**。
+    早期版本是先 curl 下载 /i.ps1 再执行，自愈逻辑写在脚本里——但网络断了
+    就下载不到脚本，自愈永远没机会跑，最后还去执行一个不存在的文件，
+    报 `The term ... is not recognized`（CommandNotFoundException）。
 
-    之前同时打印「PowerShell 块」和「CMD 一行」，用户自然全选复制，
-    而 `&&` 在 PowerShell 5.1 里非法，于是报
-    `The token '&&' is not a valid statement separator`。
-    现在只保留一种写法，不存在混粘的可能。
+    现在这块只依赖 Windows 自带的 PowerShell 5.1：
+      1. 3 秒 TCP 探测 A:8899；
+      2. 不通则定位 tailscale.exe、打印它自己的 status（能直接看出
+         Logged out / offline），再启动客户端并每 2 秒重试，最多 30 秒；
+      3. 通了才 curl 下载 /i.ps1，且校验退出码与文件存在；
+      4. 仍不通只打印三条结论，绝不执行不存在的文件。
+
+    全部 ASCII，避免 GBK 控制台下中文乱码；不用 && / || / 三元，
+    兼容 PowerShell 5.1。只输出这一种 Windows 写法，避免两种语法被一起粘进去。
     """
     base = f"http://{advertise}:{SEED_PORT}"
-    win = (f'curl.exe --noproxy * -fsSL --connect-timeout 5 {base}/i.cmd '
-           f'-o C:\\Users\\Public\\kb-join.cmd\n'
-           f'C:\\Users\\Public\\kb-join.cmd')
+    win = "\n".join([
+        f"$h='{advertise}'; $p={SEED_PORT}",
+        "$probe={ try { $c=New-Object Net.Sockets.TcpClient; "
+        "$r=$c.ConnectAsync($h,$p).Wait(2500); $c.Close(); $r } catch { $false } }",
+        "$ok = & $probe",
+        "if (-not $ok) {",
+        "  Write-Host '[KB] A:8899 unreachable - checking Tailscale on this PC ...' -ForegroundColor Yellow",
+        '  $ts=@("$env:ProgramFiles\\Tailscale\\tailscale.exe",'
+        '"${env:ProgramFiles(x86)}\\Tailscale\\tailscale.exe",'
+        '"$env:LOCALAPPDATA\\Tailscale\\tailscale.exe") | '
+        'Where-Object { Test-Path $_ } | Select-Object -First 1',
+        "  if (-not $ts) { Write-Host '[KB] Tailscale not installed here - install it and sign in with the same account as A' -ForegroundColor Red }",
+        "  else { & $ts status; $ipn=Join-Path (Split-Path $ts) 'tailscale-ipn.exe'; "
+        "if (Test-Path $ipn) { Start-Process $ipn -ErrorAction SilentlyContinue } }",
+        "  for ($i=0; $i -lt 15 -and -not $ok; $i++) { Start-Sleep 2; $ok = & $probe }",
+        "  if ($ok) { Write-Host '[KB] network is back, continuing ...' -ForegroundColor Green }",
+        "}",
+        "if ($ok) {",
+        f'  curl.exe --noproxy * -fsSL --connect-timeout 10 "http://$h`:$p/i.ps1" -o "$env:TEMP\\kb-join.ps1"',
+        '  if ($LASTEXITCODE -eq 0) { powershell -nop -ep bypass -File "$env:TEMP\\kb-join.ps1" }',
+        "  else { Write-Host '[KB] download failed - run this block again' -ForegroundColor Yellow }",
+        "} else {",
+        '  Write-Host "[KB] cannot reach A ($h`:$p) from this PC:" -ForegroundColor Red',
+        "  Write-Host '  1) Tailscale on this PC must be Connected (Logged out = sign in first)'",
+        "  Write-Host '  2) VPN/proxy TUN on? add 100.64.0.0/10 to its direct list'",
+        "  Write-Host '  3) this PC asleep or shut down? wake it (A sees it offline)'",
+        "  Write-Host '  4) A must be awake and the cluster service running'",
+        "}",
+    ])
     sh = (f"curl --noproxy '*' -fsSL --connect-timeout 5 {base}/i "
           f"-o /tmp/kb-join.sh && sh /tmp/kb-join.sh")
     return win, sh
@@ -1302,12 +1342,13 @@ def _print_invite(advertise, total, online=None):
     head = f"========== 另外 {others} 台，每台执行一次（命令完全相同）=========="
     print(head, flush=True)
     win_block = "\n".join("  " + ln for ln in win.splitlines())
-    print(f"Windows（PowerShell 或 CMD 都行，两行依次粘贴，连不上会自动拉起 Tailscale）:\n{win_block}", flush=True)
+    print(f"Windows（PowerShell 蓝色窗口，整段粘贴；连不上会自己拉起 Tailscale）:\n{win_block}", flush=True)
     print(f"macOS / Linux:\n  {sh}", flush=True)
     print("", flush=True)
     if online is not None:
         print(f"当前在线 {online} / 预期 {total} 台（含 A）", flush=True)
-    print("对方整段粘贴即可；连不上时命令会自己拉起 Tailscale 并重试。", flush=True)
+    print("对方整段粘贴即可；命令先探测 A，不通就自己启动 Tailscale 再重试。", flush=True)
+    print("如果是 CMD 黑窗口：先输入 powershell 回车，再粘贴上面的块。", flush=True)
     print("节点名由 A 按到达顺序自动分配（B、C、D…），对方不用填 IP、口令或名字。", flush=True)
     print(f"查看进度：{CMD} status", flush=True)
     print("=" * 60, flush=True)

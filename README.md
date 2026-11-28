@@ -539,16 +539,19 @@ GET  /api/v2/orders/async/{id} # 查询 queued / processing / done / failed
 **任意机器一条命令加入计算集群**：A 上只运行 `./集群`（第一次可先 `./集群 install` 装进 PATH，之后在任意目录直接敲 `集群`；macOS/Linux 只有 `python3`，没有 `python`；Windows 用 `python 集群.py`）。这一条命令会先把没开的依赖自己打开——Docker Desktop / OrbStack、MySQL、Tailscale，起不来才打印要手工执行的那一条；然后问「一共部署几台电脑」，自动取 Tailscale 地址、构建/重建 Worker 镜像、创建 MySQL 账号、**后台常驻** 8899 种子服务，并给 A 自己也起一个 Worker（A 不再只当报名处）。最后打印其他机器要执行的**那一条命令**，B/C/D 不用装 Python、不用先接收文件，粘进去就行：
 
 ```powershell
-# Windows（PowerShell 和 CMD 都能跑，两行依次粘贴；.cmd 自带网络自愈）
-curl.exe --noproxy * -fsSL --connect-timeout 5 http://<A的IP>:8899/i.cmd -o C:\Users\Public\kb-join.cmd
-C:\Users\Public\kb-join.cmd
+# Windows：PowerShell 蓝窗口，整段粘贴（探测 + 自愈都在这一段里，不依赖下载）
+$h='<A的IP>'; $p=8899; $ok=$false
+$probe={ try { $c=New-Object Net.Sockets.TcpClient; $r=$c.ConnectAsync($h,$p).Wait(2500); $c.Close(); $r } catch { $false } }
+$ok = & $probe
+if (-not $ok) { 打印本机 tailscale status；启动 Tailscale 客户端；每 2 秒重试，最多 30 秒 }
+if ($ok) { 下载 /i.ps1 并执行 } else { 打印四条结论，不执行任何文件 }
 ```
 ```bash
 # macOS / Linux
 curl --noproxy '*' -fsSL --connect-timeout 5 http://<A的IP>:8899/i -o /tmp/kb-join.sh && sh /tmp/kb-join.sh
 ```
 
-Windows 走 `.cmd` 是刻意的：`.cmd` 由 cmd.exe 解释、PowerShell 里也能直接执行，所以**不存在「我在哪个窗口」的问题**。早先分别给 PowerShell 块和 CMD 行，全选复制会把两种语法混在一起，`&&` 在 PowerShell 5.1 里非法（`The token '&&' is not a valid statement separator`）。`/i.cmd` 会先 2.5 秒探测 A，不通就自动拉起本机 Tailscale 重试，仍不通才打印排查提示。
+Windows 这块的关键是**探测与自愈内联在粘贴的文本里**：早期版本先 `curl` 下载 `/i.ps1` 再执行、自愈写在脚本里，网络断了就下载不到脚本，自愈永远没机会跑，最后还去执行一个不存在的文件（`CommandNotFoundException`）。现在先探测 A，不通就打印本机 `tailscale status`（能直接区分 `Logged out` 与 `offline`）、启动客户端并重试 30 秒，通了才下载，下载失败不再执行任何文件。全 ASCII、不用 `&&`/`||`/三元，兼容 PowerShell 5.1；只提供一种 Windows 写法，避免两种语法被一起粘进去（CMD 黑窗口先输 `powershell`）。
 
 所有机器执行的是**同一条命令**：节点名由 A 按到达顺序自动分配（B、C、D…，同机重跑按来源 IP 复用，不会越加越多），口令随 `/env` 下发，不用填 IP、名字或密码。引导脚本自动完成：识别容器运行时（docker/podman/nerdctl）→ 拉取集群参数并申请节点名 → 下载并加载镜像 → **容器出网自检** → 启动 Worker 容器 → 注册节点 → 打印日志。命令带 `--noproxy`，挂梯子也能用；若梯子 TUN 吞掉容器流量，自检会在启动前发现并自动切换 `--network host`（也可用 `--net host|bridge` 手动指定），两种网络都不通时才报错并打印该改的防火墙/规则。`python3 集群.py doctor --seed <A的IP>` 可分层诊断宿主机与容器到 Redis/MySQL 的连通性。需要容器运行时是硬条件——鸿蒙/iOS/Android 手机平板跑不了容器，不能当计算节点。`python3 集群.py status --seed <A的IP>` 显示「在线 N / 预期 M 台」和还差几台，`python3 集群.py invite` 可随时重新打印加入命令。完整说明见 `集群使用说明.md`。
 
