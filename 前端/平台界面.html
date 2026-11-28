@@ -162,6 +162,18 @@
   .cluster-errors { font-size: 12px; color: #8a5a00; background: #fffdf5; border: 1px dashed #ffe0a3; border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; }
   .cluster-errors summary { cursor: pointer; font-weight: 600; }
   .cluster-errors ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.7; }
+  .cluster-ops { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .cluster-ops label { font-size: 13px; color: #5a6472; display: inline-flex; align-items: center; gap: 6px; }
+  .cluster-ops input { width: 76px; padding: 6px 8px; border: 1px solid #d9dee8; border-radius: 7px; font-size: 13px; }
+  .cluster-msg { font-size: 12.5px; line-height: 1.7; margin-top: 8px; color: #5a6472; }
+  .cluster-msg.ok { color: #1f8a4c; }
+  .cluster-msg.err { color: #c0392b; }
+  .cluster-msg:empty { display: none; }
+  .join-box { margin-top: 10px; }
+  .join-box h3 { margin: 12px 0 6px; font-size: 13px; color: #5a6472; display: flex; align-items: center; gap: 8px; }
+  .join-box pre { margin: 0; background: #f6f8fc; border: 1px solid #e3e8f2; border-radius: 8px; padding: 10px 12px;
+    font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow: auto; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
   .tiny { font-size: 12px; color: #96a0b2; font-weight: 400; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   /* 长 ID（请求号 / 订单号）只显示一行，悬停可看全文 */
@@ -692,6 +704,7 @@ function nodeStateTag(n) {
 
 async function loadCluster(box) {
   stopClusterAuto();
+  ensureClusterShell(box || document.querySelector('.tab-panel[data-tab="cluster"]'));
   await renderCluster(true);
   if (clusterAuto && currentTab === 'cluster') {
     clusterTimer = setInterval(() => renderCluster(false), CLUSTER_REFRESH_MS);
@@ -708,21 +721,205 @@ function toggleClusterAuto() {
 }
 async function refreshCluster() { await renderCluster(false); }
 
+/* 集群管理面板只建一次：自动刷新只替换下面的数据区，
+   这样输入框、加入命令不会每 5 秒被冲掉。 */
+function clusterMgmtHtml() {
+  return `<div class="panel cluster-head">
+    <div class="cluster-toolbar">
+      <div>
+        <h2>集群管理</h2>
+        <div class="tiny" id="clusterMgmtStatus">正在读取集群状态…</div>
+      </div>
+      <div class="row-actions">
+        <button class="btn btn-ok" id="clusterStartBtn" onclick="startCluster()">启动集群</button>
+        <button class="btn btn-danger" id="clusterStopBtn" onclick="stopCluster()">停止集群</button>
+        <button class="btn" onclick="restartCluster()">重启</button>
+      </div>
+    </div>
+    <div class="cluster-ops">
+      <label>预期台数（含 A）<input type="number" id="clusterExpectInput" min="1" max="99" step="1"></label>
+      <button class="btn btn-primary" onclick="saveClusterExpect()">保存台数</button>
+      <button class="btn" onclick="loadJoinCommand()">生成加入命令</button>
+      <span class="tiny">改大后把命令发给新电脑；改小不会踢掉正在算的机器。</span>
+    </div>
+    <div class="cluster-msg" id="clusterOpsMsg"></div>
+    <div class="join-box" id="clusterJoinBox"></div>
+  </div>`;
+}
+
+function ensureClusterShell(box) {
+  if (!box) return null;
+  let body = box.querySelector('#clusterBody');
+  if (!body) {
+    box.innerHTML = clusterMgmtHtml() + '<div id="clusterBody"></div>';
+    body = box.querySelector('#clusterBody');
+  }
+  return body;
+}
+
+function clusterMsg(text, kind) {
+  const el = document.getElementById('clusterOpsMsg');
+  if (!el) return;
+  el.className = 'cluster-msg' + (kind ? ' ' + kind : '');
+  el.innerHTML = text;
+}
+
+function updateClusterMgmt(d) {
+  const ns = d.node_summary || {};
+  const cfg = d.config || {};
+  const el = document.getElementById('clusterMgmtStatus');
+  if (el) {
+    el.innerHTML = '种子服务 ' +
+      (cfg.seed_ok ? '<span class="tag ok">运行中</span>' : '<span class="tag danger">未运行</span>') +
+      '　在线 <b>' + num(ns.online) + '</b> / 预期 <b>' + (ns.expected ? num(ns.expected) : '—') + '</b> 台' +
+      (cfg.seed ? '　<span class="mono">' + esc(cfg.seed) + '</span>' : '');
+  }
+  const input = document.getElementById('clusterExpectInput');
+  if (input && document.activeElement !== input) input.value = ns.expected || '';
+  const startBtn = document.getElementById('clusterStartBtn');
+  const stopBtn = document.getElementById('clusterStopBtn');
+  if (startBtn) startBtn.disabled = !!cfg.seed_ok;
+  if (stopBtn) stopBtn.disabled = !cfg.seed_ok;
+}
+
+async function saveClusterExpect() {
+  const input = document.getElementById('clusterExpectInput');
+  const n = Number(input && input.value);
+  if (!Number.isInteger(n) || n < 1 || n > 99) {
+    clusterMsg('台数需为 1–99 的整数', 'err');
+    return;
+  }
+  try {
+    clusterMsg('正在保存…');
+    const d = await api('/cluster/expect', { method: 'POST', body: { expect: n } });
+    clusterMsg(esc(d.message || ('已改为 ' + d.expect + ' 台')) +
+      (d.next ? '；下一个加入的节点名：<b>' + esc(d.next) + '</b>' : ''), 'ok');
+    await renderCluster(false);
+  } catch (e) {
+    clusterMsg('保存失败：' + esc(e.message), 'err');
+  }
+}
+
+async function startCluster() {
+  if (!confirm('启动 A 的种子服务与本机 Worker？\n首次启动可能要构建/导出镜像，约 1–3 分钟。')) return;
+  try {
+    clusterMsg('正在启动…（后台进行，关掉页面也不影响）');
+    const d = await api('/cluster/start', { method: 'POST', body: {} });
+    clusterMsg(esc(d.message || '已提交启动'), 'ok');
+    setTimeout(() => renderCluster(false), 2500);
+  } catch (e) {
+    clusterMsg('启动失败：' + esc(e.message), 'err');
+  }
+}
+
+async function stopCluster() {
+  if (!confirm('停止 A 的种子服务与本机 Worker？\n\nB/C/D 会连不上 Redis 自动退出重试，' +
+               '已加入的机器名单不会删；重新启动后会自动接回。')) return;
+  try {
+    clusterMsg('正在停止…');
+    const d = await api('/cluster/stop', { method: 'POST', body: {} });
+    clusterMsg(esc(d.message || '已停止') +
+      ((d.notes || []).length ? '<br>' + d.notes.map(esc).join('<br>') : ''), 'ok');
+    setTimeout(() => renderCluster(false), 1500);
+  } catch (e) {
+    clusterMsg('停止失败：' + esc(e.message), 'err');
+  }
+}
+
+async function restartCluster() {
+  if (!confirm('重启 A 的集群服务（先停再起）？\n用于本机 Worker 卡住或镜像更新后。')) return;
+  try {
+    clusterMsg('正在重启…');
+    const d = await api('/cluster/restart', { method: 'POST', body: {} });
+    clusterMsg(esc(d.message || '已提交重启') +
+      ((d.notes || []).length ? '<br>' + d.notes.map(esc).join('<br>') : ''), 'ok');
+    setTimeout(() => renderCluster(false), 4000);
+  } catch (e) {
+    clusterMsg('重启失败：' + esc(e.message), 'err');
+  }
+}
+
+async function loadJoinCommand() {
+  const box = document.getElementById('clusterJoinBox');
+  if (!box) return;
+  box.innerHTML = '<div class="empty">正在生成加入命令…</div>';
+  try {
+    const d = await api('/cluster/join');
+    const hosts = (d.hosts || []).join(', ');
+    box.innerHTML = `<div class="tiny">把下面任意一段原样发给新电脑（每台相同）。当前可用地址：
+        <span class="mono">${esc(hosts)}</span>；下一台会拿到节点名 <b>${esc(d.next || '')}</b>。
+        已注册 ${num(d.online)} 台 / 预期 ${d.expect ? num(d.expect) : '—'} 台。</div>
+      <h3>Windows（PowerShell 蓝色窗口，整段粘贴）
+        <button class="btn" onclick="copyJoin('ps')">复制</button></h3>
+      <pre id="joinPs">${esc((d.commands || {}).powershell || '')}</pre>
+      <h3>macOS / Linux（终端整行粘贴）
+        <button class="btn" onclick="copyJoin('sh')">复制</button></h3>
+      <pre id="joinSh">${esc((d.commands || {}).shell || '')}</pre>
+      <div class="tiny">${esc(d.note || '')}</div>`;
+  } catch (e) {
+    box.innerHTML = '<div class="cluster-msg err">生成失败：' + esc(e.message) + '</div>';
+  }
+}
+
+function copyJoin(kind) {
+  const el = document.getElementById(kind === 'ps' ? 'joinPs' : 'joinSh');
+  if (!el) return;
+  const text = el.textContent || '';
+  const done = () => clusterMsg('命令已复制，粘贴到目标电脑即可', 'ok');
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    if (ok) done(); else clusterMsg('复制失败，请手动全选复制', 'err');
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+
+async function forgetClusterNode(name) {
+  if (!confirm('把 ' + name + ' 从集群名单移除？\n\n只清名单并把预期台数减 1，' +
+               '不会停止那台电脑上的计算；要彻底下线，请关闭那台电脑或执行 集群 stop。')) return;
+  try {
+    const d = await api('/cluster/forget', { method: 'POST', body: { names: [name] } });
+    if ((d.removed || []).length) {
+      clusterMsg('已移除 ' + esc(d.removed.join('、')) + '，预期台数变为 ' + num(d.expect) + ' 台。' +
+        ((d.still_live || []).length ? '<br>注意：' + esc(d.still_live.join('、')) +
+          ' 现在还在算，关机或执行 集群 stop 后才会真正退出。' : ''), 'ok');
+    } else {
+      clusterMsg('没有移除：' + esc((d.skipped || []).join('；') || '名单里没有它'), 'err');
+    }
+    await renderCluster(false);
+  } catch (e) {
+    clusterMsg('移除失败：' + esc(e.message), 'err');
+  }
+}
+
 async function renderCluster(initial) {
   const box = document.querySelector('.tab-panel[data-tab="cluster"]');
   if (!box) return;
   if (!initial && document.hidden) return;   // 后台标签页不刷，省请求
   if (clusterLoading) return;
+  const body = ensureClusterShell(box);
   clusterLoading = true;
-  if (initial) box.innerHTML = '<div class="empty">正在读取集群数据…</div>';
+  if (initial && body) body.innerHTML = '<div class="empty">正在读取集群数据…</div>';
   try {
     const d = await api('/cluster?limit=20&stock_limit=100');
     if (currentTab !== 'cluster') return;
     const y = window.scrollY;
-    box.innerHTML = clusterHtml(d);
+    if (body) body.innerHTML = clusterHtml(d);
+    updateClusterMgmt(d);
     window.scrollTo(0, y);
   } catch (e) {
-    if (initial) box.innerHTML = '<div class="empty">集群数据读取失败：' + esc(e.message) + '</div>';
+    if (initial && body) body.innerHTML = '<div class="empty">集群数据读取失败：' + esc(e.message) + '</div>';
   } finally {
     clusterLoading = false;
   }
@@ -746,9 +943,14 @@ function clusterHtml(d) {
       '<br>节点心跳、队列、实时库存都读不到。先在 A 上确认 Redis 容器：<code>./集群 middleware</code>；' +
       '后端不在 A 上时用 <code>KB_DIST_REDIS_URL</code> 指向 A。</div>');
   }
+  if (cfg.seed_ok === false) {
+    alerts.push('<div class="cluster-alert warn"><b>种子服务未运行</b>：点上方「启动集群」即可（等价于 <code>./集群 up</code>）；' +
+      '已经在算的节点会在它恢复后自动接回。</div>');
+  }
   if (expect && online < expect) {
     alerts.push('<div class="cluster-alert warn"><b>节点未齐</b>：在线 ' + online + ' / 预期 ' + expect +
-      ' 台，还差 ' + (expect - online) + ' 台。在 A 上执行 <code>./集群 invite</code> 重新取加入命令。</div>');
+      ' 台，还差 ' + (expect - online) + ' 台。点上方「生成加入命令」，把命令发给新电脑即可；' +
+      '也可以在 A 上执行 <code>./集群 invite</code>。</div>');
   }
   if (Number(q.pending || 0) > 0) {
     alerts.push('<div class="cluster-alert warn"><b>队列有 ' + num(q.pending) + ' 条未确认</b>：' +
@@ -778,7 +980,10 @@ function clusterHtml(d) {
     <td>${n.workers}</td>
     <td>${num(n.processed)}</td>
     <td>${n.last_seen ? fmtAgo(n.last_seen) : '—'}</td>
-    <td>${nodeStateTag(n)}${n.note ? '<div class="tiny">' + esc(n.note) + '</div>' : ''}</td>
+    <td>${nodeStateTag(n)}${n.note && n.note !== '已掉线' ? '<div class="tiny">' + esc(n.note) + '</div>' : ''}</td>
+    <td>${n.name === 'A'
+      ? '<span class="tiny">种子节点</span>'
+      : '<button class="btn btn-danger" onclick="forgetClusterNode(\'' + esc(n.name) + '\')">移除</button>'}</td>
   </tr>`).join('');
 
   const nodeOnline = {};
@@ -917,8 +1122,8 @@ function clusterHtml(d) {
     </div>
     <div class="panel">
       <h2>计算节点</h2>
-      <table><thead><tr><th>节点</th><th>角色</th><th>主机名</th><th>IP</th><th>进程</th><th>累计处理</th><th>最后心跳</th><th>状态</th></tr></thead>
-      <tbody>${nodeRows || '<tr><td colspan="8" class="empty">暂无节点信息。</td></tr>'}</tbody></table>
+      <table><thead><tr><th>节点</th><th>角色</th><th>主机名</th><th>IP</th><th>进程</th><th>累计处理</th><th>最后心跳</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody>${nodeRows || '<tr><td colspan="9" class="empty">暂无节点信息。</td></tr>'}</tbody></table>
     </div>
     ${queuePanel}
     ${requestPanel}

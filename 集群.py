@@ -1465,6 +1465,12 @@ class SeedContext:
 
 
 def _make_handler(ctx):
+    # 已经授权过的来源网段；新机器从没见过的网段进来时动态补一条
+    granted = set(_lan_grant_hosts(ctx.hosts))
+    if ctx.allow_host:
+        granted.add(str(ctx.allow_host))
+    grant_lock = threading.Lock()
+
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1576,6 +1582,18 @@ def _make_handler(ctx):
                 except Exception:
                     info = {}
                 name = _alloc_slot(self.client_address[0], str(info.get("hostname") or ""))
+                ip = self.client_address[0]
+                # 换了 Wi-Fi / 机器来自别的子网时，按来源补 MySQL 授权，
+                # 否则会出现「8899 通、3306 Access denied」这种半通状态。
+                subnet = ".".join(ip.split(".")[:3]) + ".%" if ip.count(".") == 3 else ""
+                if subnet and subnet not in granted:
+                    with grant_lock:
+                        if subnet not in granted:
+                            try:
+                                _ensure_mysql_account(ctx.password, [subnet])
+                                granted.add(subnet)
+                            except Exception as exc:
+                                _log(f"为网段 {subnet} 补 MySQL 授权失败：{exc}")
                 _log(f"分配节点名 {name}（{self.client_address[0]}）")
                 self._send(200, {"ok": True, "name": name})
                 return
@@ -1777,6 +1795,24 @@ def _print_invite(advertise, total, online=None, hosts=None):
     print("", flush=True)
 
 
+def _container_env(name=CONTAINER):
+    """读容器当前的环境变量，用来判断地址是否过期。"""
+    r = _run(["docker", "inspect", "-f", "{{json .Config.Env}}", name],
+             check=False, capture=True, quiet=True)
+    if r.returncode != 0:
+        return {}
+    try:
+        items = json.loads((r.stdout or "").strip() or "[]")
+    except Exception:
+        return {}
+    out = {}
+    for item in items:
+        if isinstance(item, str) and "=" in item:
+            key, value = item.split("=", 1)
+            out[key] = value
+    return out
+
+
 def _ensure_local_worker(ctx):
     """A 自己也算一个计算节点：本机 Worker 没跑就自动拉起来。
 
@@ -1785,17 +1821,9 @@ def _ensure_local_worker(ctx):
     """
     if not _docker_ok():
         return
-    r = _run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
-             check=False, capture=True, quiet=True)
-    if r.returncode == 0 and r.stdout.strip() == "true":
-        current = _run(["docker", "inspect", "-f", "{{.Image}}", CONTAINER],
-                       check=False, capture=True, quiet=True).stdout.strip()
-        if current and current == _image_id():
-            _log("本机 Worker 已在运行（节点 A，镜像已是最新），直接复用")
-            return
-        _log("本机 Worker 还在用旧镜像，按新镜像重建 ...")
 
-    # 本机容器优先走局域网地址：即使 Tailscale 没连上也照常算单
+    # 先算出现在应该用什么地址，再和正在跑的容器比对：换了 Wi-Fi / DHCP 变了之后，
+    # 旧容器还在用旧 IP，会一直连不上 MySQL（表现为 Worker 反复重启、心跳消失）。
     local_host = (ctx.hosts or [ctx.mysql_host])[0]
     cfg = ctx.config(local_host)
     env = {
@@ -1811,6 +1839,25 @@ def _ensure_local_worker(ctx):
     }
     if not env["KB_DB_HOST"] or not env["KB_DIST_REDIS_URL"]:
         return
+
+    r = _run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
+             check=False, capture=True, quiet=True)
+    if r.returncode == 0 and r.stdout.strip() == "true":
+        current = _run(["docker", "inspect", "-f", "{{.Image}}", CONTAINER],
+                       check=False, capture=True, quiet=True).stdout.strip()
+        cur_env = _container_env()
+        same_image = bool(current) and current == _image_id()
+        same_db = cur_env.get("KB_DB_HOST") == env["KB_DB_HOST"]
+        same_redis = cur_env.get("KB_DIST_REDIS_URL") == env["KB_DIST_REDIS_URL"]
+        if same_image and same_db and same_redis:
+            _log("本机 Worker 已在运行（节点 A，地址与镜像都是最新），直接复用")
+            return
+        why = []
+        if not same_image:
+            why.append("镜像有更新")
+        if not same_db or not same_redis:
+            why.append(f"数据库/Redis 地址变了（{cur_env.get('KB_DB_HOST') or '未知'} → {env['KB_DB_HOST']}）")
+        _log(f"本机 Worker 需要重建（{'，'.join(why)}）...")
 
     targets = _targets_from_env(env)
     netmode = "bridge"
@@ -2028,11 +2075,49 @@ def _online_count(advertise, timeout=5):
     return 1 + len([n for n in nodes if n in live])
 
 
+def _ctx_from_state(state, advertise, hosts):
+    """用状态文件重建一份 SeedContext，供「种子已在跑」时刷新本机 Worker。"""
+    password = str(state.get("db_password") or "")
+    if not password:
+        return None
+    redis_url = str(state.get("redis_url") or f"redis://{advertise}:{REDIS_PORT}/0")
+    try:
+        redis_host = urllib.parse.urlparse(redis_url).hostname or ""
+    except Exception:
+        redis_host = ""
+    local_names = set(hosts) | {str(state.get("seed") or ""), "127.0.0.1", "localhost"}
+    return SeedContext(
+        advertise=advertise, password=password, share_password=True,
+        redis_url=redis_url, kafka_brokers="",
+        mysql_host=advertise, allow_host=state.get("allow_host") or DEFAULT_ALLOW_HOST,
+        backend=state.get("backend") or "redis",
+        expect=int(state.get("expect") or 0), hosts=hosts,
+        redis_local=redis_host in local_names,
+    )
+
+
 def cmd_up(args):
     state = _load_state()
     advertise = args.advertise or state.get("seed") or _advertise_ip()
-    if _seed_alive(advertise):
+    # 记录里的地址可能已经失效（换了 Wi-Fi），但种子还在本机 8899 上跑
+    alive = _seed_alive(advertise) or _seed_alive("127.0.0.1", timeout=1)
+    if alive and not _seed_alive(advertise, timeout=1):
+        _log(f"种子服务在本机运行，但记录的地址 {advertise} 已不可达（可能换了网络）")
+    if alive:
         _log(f"种子服务已在运行：http://{advertise}:{SEED_PORT}")
+        # 顺便校正 A 本机 Worker：地址变了就按当前局域网地址重建，不用手工 down/up
+        try:
+            state = _load_state()
+            hosts_now = _candidate_hosts(advertise)
+            ctx = _ctx_from_state(state, advertise, hosts_now)
+            if ctx:
+                # 新网段要补 MySQL 授权，否则 8899 通了、3306 会 Access denied
+                grant_hosts = ([str(state.get("allow_host") or DEFAULT_ALLOW_HOST)]
+                               + _lan_grant_hosts(hosts_now))
+                _ensure_mysql_account(ctx.password, grant_hosts)
+                _ensure_local_worker(ctx)
+        except Exception as exc:
+            _log(f"检查本机 Worker 失败（不影响其他节点）：{exc}")
         total = int(state.get("expect") or 2)
         want = int(getattr(args, "nodes", 0) or 0)
         online = _online_count(advertise)

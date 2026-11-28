@@ -10,13 +10,27 @@
     orders    订单汇总（总数 / 今日 / 金额 / 状态分布 / 最近单据）
     config    种子地址、Redis、MySQL、预期台数等（口令一律脱敏）
 
-接口只读，不做任何写操作；任一部分失败只影响该部分，其它数据照常返回，
-失败原因统一放在 errors 里，前端直接展示，便于现场排查。
+接口分为两类：
+
+    只读：GET /api/platform/cluster     看节点、队列、请求、库存对照、订单、配置
+    管理：GET  /api/platform/cluster/join      生成加入命令（Windows / macOS）
+          POST /api/platform/cluster/expect    改预期台数（等价 ./集群 3）
+          POST /api/platform/cluster/forget    从名单移除某台（等价 ./集群 forget C）
+          POST /api/platform/cluster/start     启动 A 的种子服务 + 本机 Worker
+          POST /api/platform/cluster/stop      停止 A 的种子服务 + 本机 Worker
+          POST /api/platform/cluster/restart   先停再起
+
+只读部分任一块失败只影响该块，其它数据照常返回，失败原因统一放在 errors 里。
+管理动作只动 A 本机（状态文件 / 种子进程 / Worker 容器），不会远程停止 B/C/D。
 """
 import json
 import os
 import re
+import signal
 import socket
+import subprocess
+import sys
+import threading
 import time
 import urllib.request
 
@@ -35,6 +49,16 @@ HEARTBEAT_FRESH_SECONDS = 150
 MAX_STATUS_KEYS = 3000
 MAX_RESERVATION_KEYS = 500
 MAX_STOCK_KEYS = 2000
+
+CLUSTER_SCRIPT = os.path.join(ROOT_DIR, "集群.py")
+CLUSTER_LOG = os.path.join(ROOT_DIR, "集群日志.txt")
+WORKER_CONTAINER = "kb-order-worker"
+
+# 集群管理动作是个别执行的：同一时刻只允许一次「启动」，避免连点起两个种子进程
+_START_LOCK = threading.Lock()
+_START_STATE = {"proc": None, "at": 0.0}
+_STATE_LOCK = threading.Lock()
+_CLUSTER_MOD = None
 
 
 def _token_from_request():
@@ -114,6 +138,152 @@ def _fmt_ts(ts):
     except (TypeError, ValueError):
         return ""
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else ""
+
+
+# ---------------------------------------------------------------------------
+# 管理动作：改台数 / 启停集群 / 生成加入命令
+#
+# 页面上的按钮最终都落到这几个函数，行为与 集群.py 的命令行子命令一致：
+# 只改 A 的 集群状态.json（原子写）、只启停 A 本机的种子与 Worker，
+# 不试图远程停止 B/C/D —— 那些机器本来就可以直接关机。
+# ---------------------------------------------------------------------------
+
+def _cluster_module():
+    """按需导入项目根目录的 集群.py，复用它的地址探测与命令生成。"""
+    global _CLUSTER_MOD
+    if _CLUSTER_MOD is not None:
+        return _CLUSTER_MOD
+    if ROOT_DIR not in sys.path:
+        sys.path.insert(0, ROOT_DIR)
+    import importlib
+    _CLUSTER_MOD = importlib.import_module("集群")
+    return _CLUSTER_MOD
+
+
+def _save_state(data):
+    """原子写状态文件，避免种子服务恰好在这时读到半个 JSON。"""
+    with _STATE_LOCK:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATE_FILE)
+
+
+def _live_heartbeats():
+    """当前有心跳的节点 {名字: 最后上报时间}，读不到 Redis 就返回空。"""
+    cfg = _dist_settings()
+    state = _load_state()
+    urls = []
+    for url in (os.environ.get("KB_DIST_REDIS_URL"), cfg.get("redis_url"), state.get("redis_url")):
+        url = str(url or "").strip()
+        if url and url not in urls:
+            urls.append(url)
+    for url in urls:
+        try:
+            r = _redis_client(url)
+        except Exception:
+            continue
+        try:
+            names = {}
+            keys = list(r.scan_iter(match="poc:node:*", count=200))
+            for raw in (r.mget(keys) if keys else []):
+                if not raw:
+                    continue
+                try:
+                    info = json.loads(raw)
+                except Exception:
+                    continue
+                name = str(info.get("node") or "").strip()
+                if name:
+                    names[name] = int(info.get("updated_at") or 0)
+            return names
+        except Exception:
+            continue
+    return {}
+
+
+def _spawn_up(expect):
+    """后台拉起 `集群.py up --nodes N`（独立会话，管理页关了也不影响）。"""
+    argv = [sys.executable, CLUSTER_SCRIPT, "up", "--nodes", str(expect)]
+    kw = {"cwd": ROOT_DIR, "stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kw["creationflags"] = 0x00000008 | 0x00000200
+    else:
+        kw["start_new_session"] = True
+    with open(CLUSTER_LOG, "ab") as lf:
+        lf.write(("\n===== %s 管理页启动 =====\n"
+                  % time.strftime("%Y-%m-%d %H:%M:%S")).encode("utf-8"))
+        lf.flush()
+        return subprocess.Popen(argv, stdout=lf, stderr=lf, **kw)
+
+
+def _start_cluster(expect):
+    if _seed_snapshot() is not None:
+        return {"started": False, "seed_ok": True,
+                "message": "集群服务已经在运行，不用重复启动"}
+    with _START_LOCK:
+        proc = _START_STATE.get("proc")
+        if proc is not None and proc.poll() is None and time.time() - _START_STATE["at"] < 180:
+            return {"started": True, "pid": proc.pid,
+                    "message": "上一次启动还在进行中，请稍候…"}
+        proc = _spawn_up(expect)
+        _START_STATE["proc"] = proc
+        _START_STATE["at"] = time.time()
+    return {"started": True, "pid": proc.pid,
+            "message": "已提交后台启动（首次可能要建镜像，约 1–3 分钟），页面会自动刷新"}
+
+
+def _pid_is_local_seed(pid):
+    """确认这个 PID 确实是本机的种子进程，避免后端跑在 B 上时误杀同号进程。"""
+    try:
+        if os.name == "nt":
+            r = subprocess.run(["wmic", "process", "where", f"ProcessId={pid}",
+                                "get", "CommandLine", "/value"],
+                               capture_output=True, text=True, timeout=8)
+            text = r.stdout or ""
+        else:
+            r = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                               capture_output=True, text=True, timeout=8)
+            text = r.stdout or ""
+        return "集群.py" in text and "seed" in text
+    except Exception:
+        return True   # 查不到进程信息时不拦，保持和命令行一致的行为
+
+
+def _stop_cluster():
+    """停掉 A 上的种子服务与本机 Worker；B/C/D 不受影响。"""
+    stopped, notes = [], []
+    state = _load_state()
+    pid = int(state.get("seed_pid") or 0)
+    if pid and not _pid_is_local_seed(pid):
+        notes.append(f"PID {pid} 不是本机的种子进程（后端可能不在 A 上），已跳过；"
+                     f"请到 A 上操作")
+        pid = 0
+    if pid:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                               capture_output=True, timeout=10)
+            else:
+                os.kill(pid, signal.SIGTERM)
+            stopped.append(f"种子服务（PID {pid}）")
+        except ProcessLookupError:
+            notes.append(f"种子进程 {pid} 已经不在了，已清掉记录")
+        except Exception as exc:
+            notes.append(f"停止种子进程失败：{exc}")
+        state.pop("seed_pid", None)
+        _save_state(state)
+    else:
+        notes.append("没有记录到后台种子服务 PID；如果它是在终端前台跑的，请回那个窗口按 Ctrl+C")
+
+    try:
+        r = subprocess.run(["docker", "stop", WORKER_CONTAINER],
+                           capture_output=True, timeout=30)
+        if r.returncode == 0:
+            stopped.append("本机 Worker 容器")
+    except Exception as exc:
+        notes.append(f"停止本机 Worker 失败：{exc}")
+    return stopped, notes
 
 
 # ---------------------------------------------------------------------------
@@ -617,3 +787,208 @@ def api_platform_cluster_ping():
             "ok": False, "url": _safe_url(url),
             "error": f"{exc.__class__.__name__}: {exc}",
         }), 503
+
+
+# ---------------------------------------------------------------------------
+# 集群管理（写操作）：只动 A 的名单与本机进程
+# ---------------------------------------------------------------------------
+
+def _join_hosts(mod, advertise):
+    """加入命令里的候选地址，把管理员当前访问的地址排最前（最能连通的）。"""
+    hosts = [str(h).strip() for h in (mod._candidate_hosts(advertise) or []) if str(h).strip()]
+    host = (request.host or "").split(":")[0].strip("[]")
+    if host and host in hosts and hosts[0] != host:
+        hosts.remove(host)
+        hosts.insert(0, host)
+    if not hosts and advertise:
+        hosts = [advertise]
+    return hosts
+
+
+@bp.get("/join")
+def api_platform_cluster_join():
+    """生成给新机器粘贴的加入命令（与 `集群 invite` 打印的完全一致）。"""
+    err = _require_admin()
+    if err:
+        return err
+    try:
+        mod = _cluster_module()
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"无法加载 集群.py：{exc}"}), 500
+
+    state = _load_state()
+    advertise = str(state.get("seed") or "").strip()
+    if not advertise:
+        try:
+            advertise = mod._advertise_ip()
+        except Exception:
+            advertise = (request.host or "").split(":")[0]
+
+    hosts = _join_hosts(mod, advertise)
+    win, sh = mod._join_commands(advertise, hosts)
+    seed = _seed_snapshot()
+    seed_ok = seed is not None
+    seed = seed or {}
+    online = len(seed.get("nodes") or {}) + 1   # 注册表里的都是 B/C/D，再加 A
+    expect = int(seed.get("expect") or state.get("expect") or 0)
+    return jsonify({
+        "ok": True,
+        "advertise": advertise,
+        "hosts": hosts,
+        "expect": expect,
+        "online": online,
+        "seed_ok": seed_ok,
+        "next": mod._next_slot_name(state),
+        "commands": {"powershell": win, "shell": sh},
+        "note": "同一局域网优先走局域网，不在同一网络时自动走 Tailscale；"
+                "每台机器粘贴同一段即可，节点名由 A 按到达顺序分配。",
+    })
+
+
+@bp.post("/expect")
+def api_platform_cluster_expect():
+    """改预期台数：写状态文件即生效，种子服务不用重启（与 ./集群 3 等价）。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    try:
+        expect = int(data.get("expect"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "台数必须是整数"}), 400
+    if not 1 <= expect <= 99:
+        return jsonify({"ok": False, "error": "台数需在 1–99 之间"}), 400
+
+    state = _load_state()
+    old = int(state.get("expect") or 0)
+    if old == expect:
+        return jsonify({"ok": True, "expect": expect, "old": old,
+                        "next": _cluster_module()._next_slot_name(state),
+                        "message": f"预期台数未变（仍是 {expect} 台）"})
+
+    state["expect"] = expect
+    state["updated_at"] = int(time.time())
+    _save_state(state)
+    online = len(_live_heartbeats()) or 1
+    message = f"预期台数 {old} → {expect} 台，立即生效"
+    if expect < online:
+        message += f"；现有 {online} 台在跑不会被踢掉，要停某台请在它那台关机或执行 集群 stop"
+    return jsonify({"ok": True, "expect": expect, "old": old, "online": online,
+                    "next": _cluster_module()._next_slot_name(state),
+                    "message": message})
+
+
+@bp.post("/forget")
+def api_platform_cluster_forget():
+    """把机器从名单里摘掉（与 ./集群 forget C 等价），不远程停止它。"""
+    err = _require_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    names = data.get("names") or []
+    if isinstance(names, str):
+        names = [names]
+    names = [str(n).strip() for n in names if str(n).strip()][:20]
+    if not names:
+        return jsonify({"ok": False, "error": "要移除哪台？请提供节点名、IP 或主机名"}), 400
+
+    state = _load_state()
+    nodes = state.get("nodes") or {}
+    slots = state.get("slots") or {}
+    live = _live_heartbeats()
+    removed, skipped, still_live = [], [], []
+
+    for raw in names:
+        key = raw.upper()
+        if key == "A":
+            skipped.append("A 是种子节点，不能移除（集群状态都在它上面）")
+            continue
+        if key not in nodes and key not in slots:
+            for name in list(slots) + list(nodes):
+                info = slots.get(name) or nodes.get(name) or {}
+                if raw.lower() in (str(info.get("ip") or "").lower(),
+                                   str(info.get("hostname") or "").lower()):
+                    key = name
+                    break
+        if key in nodes or key in slots:
+            nodes.pop(key, None)
+            slots.pop(key, None)
+            removed.append(key)
+            if key in live:
+                still_live.append(key)
+        else:
+            skipped.append(f"名单里没有 {raw}")
+
+    if removed:
+        state["nodes"] = nodes
+        state["slots"] = slots
+        expect = int(state.get("expect") or 0)
+        if expect:
+            state["expect"] = max(1, expect - len(removed))
+        state["updated_at"] = int(time.time())
+        _save_state(state)
+
+    return jsonify({
+        "ok": True,
+        "removed": removed,
+        "skipped": skipped,
+        "still_live": still_live,
+        "expect": int(state.get("expect") or 0),
+        "message": ("已移除 " + "、".join(removed)) if removed else "没有移除任何节点",
+    })
+
+
+@bp.post("/start")
+def api_platform_cluster_start():
+    """启动 A 的种子服务 + 本机 Worker（等价于 ./集群 up）。"""
+    err = _require_admin()
+    if err:
+        return err
+    state = _load_state()
+    expect = int(state.get("expect") or 0) or 2
+    try:
+        result = _start_cluster(expect)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"启动失败：{exc}"}), 500
+    return jsonify({"ok": True, **result, "expect": expect, "log": os.path.basename(CLUSTER_LOG)})
+
+
+@bp.post("/stop")
+def api_platform_cluster_stop():
+    """停止 A 上的种子服务与本机 Worker（B/C/D 会自动退出重试，不丢单）。"""
+    err = _require_admin()
+    if err:
+        return err
+    stopped, notes = _stop_cluster()
+    return jsonify({
+        "ok": True,
+        "stopped": stopped,
+        "notes": notes,
+        "message": ("已停止：" + "、".join(stopped)) if stopped else "没有可停止的进程",
+    })
+
+
+@bp.post("/restart")
+def api_platform_cluster_restart():
+    """重启 A 的集群服务：先停再起（改了镜像或本机 Worker 卡住时用）。"""
+    err = _require_admin()
+    if err:
+        return err
+    state = _load_state()
+    if _seed_snapshot() is not None and not int(state.get("seed_pid") or 0):
+        return jsonify({
+            "ok": False,
+            "error": "种子服务是在终端前台启动的（没有 PID 记录），请回那个窗口按 Ctrl+C，"
+                     "再点「启动集群」；或用 ./集群 down 停掉后台服务",
+        }), 409
+    stopped, notes = _stop_cluster()
+    time.sleep(1.5)   # 等 8899 端口释放，否则新种子会报端口被占用
+    state = _load_state()
+    expect = int(state.get("expect") or 0) or 2
+    try:
+        result = _start_cluster(expect)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"重启失败：{exc}",
+                        "stopped": stopped, "notes": notes}), 500
+    return jsonify({"ok": True, **result, "stopped": stopped, "notes": notes,
+                    "expect": expect})

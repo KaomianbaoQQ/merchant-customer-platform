@@ -1,9 +1,10 @@
 #!/bin/bash
-# 测试商城一键启动全部：Dify（Docker）+ MongoDB + 后端 + 三个网页
+# 测试商城一键启动全部：Dify（Docker）+ MongoDB + 后端 + 集群 + 三个网页
 #
 #   - Dify：进入 DIFY_DIR 执行 docker compose up -d（已在跑则秒过，Docker 没开会自动拉起来）
 #   - MongoDB：容器 testmall-mongo 没在跑就启动（聊天记录存在这里，NoSQL）
 #   - 后端：8000 端口没在跑就启动（本窗口关闭时会一并停掉）
+#   - 集群：A 的种子服务（8899）+ 本机 Worker 没在跑就后台拉起，之后可在平台管理页增减节点
 #   - 三个网页：顾客商城 / 商家后台 / 平台管理 各开一个标签页
 #   - 公网访问：需要时再双击「工具/公网访问.command」
 #
@@ -136,13 +137,37 @@ else
   echo "✅ 后端已就绪"
 fi
 
-# ---------- 5. 三个网页 ----------
+# ---------- 5. 集群（A 的种子服务 + 本机 Worker）----------
+CLUSTER_HEALTH="http://127.0.0.1:8899/health"
+CLUSTER_OK=""
+check_cluster() { curl -s --noproxy '*' -m 2 "${CLUSTER_HEALTH}" >/dev/null 2>&1; }
+
+if check_cluster; then
+  echo "✅ 种子服务已在运行，正在核对本机 Worker 的地址与镜像…"
+else
+  echo "正在启动集群（种子服务 + A 本机 Worker）…"
+fi
+# 幂等：已在跑时只核对 Worker；换了 Wi-Fi / IP 变了会自动按新地址重建
+( bash ./集群 up < /dev/null >> 集群日志.txt 2>&1 & ) || true
+for _ in $(seq 1 30); do
+  check_cluster && { CLUSTER_OK="1"; break; }
+  sleep 2
+done
+if [ -n "${CLUSTER_OK}" ]; then
+  echo "✅ 集群服务已就绪（http://127.0.0.1:8899/）"
+else
+  echo "⏳ 集群仍在后台启动（首次建镜像可能要几分钟），可稍后在平台管理 →「集群数据」查看。"
+  echo "   随时执行： 集群 status"
+fi
+
+# ---------- 6. 三个网页 ----------
 open "${LOCAL}/" "${LOCAL}/merchant" "${LOCAL}/platform"
 
 echo ""
 echo "顾客商城： ${LOCAL}/"
 echo "商家后台： ${LOCAL}/merchant"
-echo "平台管理： ${LOCAL}/platform   （管理员 admin / 12345）"
+echo "平台管理： ${LOCAL}/platform   （管理员 admin / 12345，内含「集群数据」页）"
+echo "集群状态： http://127.0.0.1:8899/"
 echo "Dify：     ${DIFY_URL}"
 echo "公网访问： 需要时再双击「工具/公网访问.command」"
 echo ""
