@@ -11,6 +11,7 @@ from .库存 import get_redis
 
 PREFIX = "poc:status"
 CLAIM_PREFIX = "poc:claim"
+NODE_PREFIX = "poc:node"
 
 
 def key(request_id):
@@ -97,3 +98,53 @@ def exists(request_id):
         return bool(get_redis().exists(key(request_id)))
     except Exception:
         return False
+
+
+def heartbeat(node, worker_id, processed=0, ttl=120):
+    """上报 Worker 进程心跳，供集群状态查看。"""
+    name = str(node or "").strip()
+    if not name:
+        return False
+    k = f"{NODE_PREFIX}:{name}:{worker_id}"
+    data = json.dumps({
+        "node": name,
+        "worker_id": str(worker_id),
+        "processed": int(processed or 0),
+        "updated_at": int(time.time()),
+    }, ensure_ascii=False)
+    try:
+        get_redis().set(k, data, ex=max(30, int(ttl)))
+        return True
+    except Exception:
+        return False
+
+
+def nodes():
+    """返回当前在线节点列表（按节点名聚合处理量）。"""
+    out = {}
+    try:
+        r = get_redis()
+        cursor = 0
+        while True:
+            cursor, keys = r.scan(cursor, match=f"{NODE_PREFIX}:*", count=200)
+            for k in keys or []:
+                raw = r.get(k)
+                if not raw:
+                    continue
+                try:
+                    info = json.loads(raw)
+                except Exception:
+                    continue
+                name = str(info.get("node") or "")
+                if not name:
+                    continue
+                item = out.setdefault(name, {"node": name, "workers": 0, "processed": 0,
+                                             "updated_at": 0})
+                item["workers"] += 1
+                item["processed"] += int(info.get("processed") or 0)
+                item["updated_at"] = max(item["updated_at"], int(info.get("updated_at") or 0))
+            if cursor == 0:
+                break
+    except Exception:
+        pass
+    return sorted(out.values(), key=lambda x: x["node"])

@@ -91,9 +91,17 @@ def run(worker_id, node_name=None):
     consumer = 消息.consumer()
     total = 0
     started = time.time()
+    last_beat = 0.0
     print(f"[{owner}] 已加入消费组 {cfg['consumer_group']}", flush=True)
+    状态.heartbeat(node, worker_id, processed=0)
+    last_beat = time.time()
     try:
         while True:
+            # 每 30 秒上报一次心跳，供集群 status 查看在线节点
+            now = time.time()
+            if now - last_beat >= 30:
+                状态.heartbeat(node, worker_id, processed=total)
+                last_beat = now
             batches = consumer.poll(timeout_ms=int(cfg["poll_timeout_ms"]),
                                     max_records=int(cfg["batch_size"]))
             if not batches:
