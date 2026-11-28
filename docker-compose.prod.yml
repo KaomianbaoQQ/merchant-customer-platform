@@ -87,13 +87,13 @@ services:
       - ./工具/备份容器内.sh:/backup.sh:ro
       - /etc/localtime:/etc/localtime:ro
     entrypoint: ["/bin/sh", "-c"]
-    # 每 20 秒看一眼时间，到点且今天还没跑过才执行（.last_run 防重复）
+    # 每 20 秒看一次：到点（或已过点但今天还没备份，例如机器休眠错过了 03:30）就补跑
     command:
       - |
         while :; do
-          now=$$(date +%H:%M); today=$$(date +%%F)
-          if [ "$$now" = "$$KB_BACKUP_AT" ] && [ "$$(cat /backup/.last_run 2>/dev/null)" != "$$today" ]; then
-            if sh /backup.sh; then echo "$$today" > /backup/.last_run; fi
+          now=$$(date +%H%M); at=$$(echo "$$KB_BACKUP_AT" | tr -d ':')
+          if [ "$$now" -ge "$$at" ] && [ "$$(cat /backup/.last_run 2>/dev/null)" != "$$(date +%F)" ]; then
+            if sh /backup.sh; then date +%F > /backup/.last_run; fi
           fi
           sleep 20
         done
@@ -124,6 +124,10 @@ services:
       KB_MONGO_URI: mongodb://mongo:27017
       KB_DATA_DIR: /data
       KB_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      # 压测脚本在宿主机签发的令牌必须能被后端校验，固定密钥（容器里没有 config.json）
+      KB_TOKEN_SECRET: ${KB_TOKEN_SECRET:?请在 .env 里设置 KB_TOKEN_SECRET}
+      # 分布式订单队列与库存共用 A 上的 kb-redis（已发布到宿主机 6379，带口令）
+      KB_DIST_REDIS_URL: redis://:${KB_CLUSTER_REDIS_PASSWORD}@host.docker.internal:6379/0
       # 端口只绑 127.0.0.1，容器看到的来源是 docker 网关（172.x）而不是 127.0.0.1。
       # 打开后「无代理头 = 本机」，商户后台/平台后台在本机仍可访问；
       # 带 Cf-Ray 的隧道请求依旧按公网处理（只能进顾客商城）。
