@@ -17,14 +17,17 @@ cs.order 表的建表 + 增删改查。
 """
 import json
 import re
+import threading
+import time
 import uuid
 from datetime import datetime
 
-from 公共.db_config import get_conn
+from 公共.db_config import get_conn, get_read_conn
 from 物流.repository import ensure_logistics, create_logistics, waybill_exists
 from 物流.status import compute_status, format_datetime
 
-# order 为保留字，统一用反引号包裹
+# order 为保留字，统一用反引号包裹。
+# 分表采用 MySQL 原生 KEY 分区，表名不变，读写 SQL 无需改动。
 TABLE = "`order`"
 
 CREATE_TABLE_SQL = """
@@ -96,12 +99,29 @@ def _column_exists(cur, table_name, column_name):
     )
     return cur.fetchone() is not None
 
-def ensure_tables():
-    """确保 cs.order 与 cs.operate_log 两张表都已存在。返回 (是否成功, 提示信息)"""
-    try:
-        conn = get_conn()
-    except Exception as e:
-        return False, f"数据库连接失败：{e}"
+_ensured_at = 0.0
+_ensure_lock = threading.Lock()
+_ENSURE_TTL = 300.0  # 5 分钟内不重复跑 DDL 检查
+
+
+def ensure_tables(force=False):
+    """确保 cs.order 与 cs.operate_log 两张表都已存在。返回 (是否成功, 提示信息)。
+
+    进程内带 TTL 守卫：原实现每次下单都跑一轮 DDL + 全表回填，是下单链路的
+    串行瓶颈。改为 5 分钟最多检查一次；force=True 可强制检查（部署/迁移时用）。
+    """
+    global _ensured_at
+    now = time.time()
+    if not force and _ensured_at and (now - _ensured_at) < _ENSURE_TTL:
+        return True, "表结构已就绪（缓存）"
+    with _ensure_lock:
+        now = time.time()
+        if not force and _ensured_at and (now - _ensured_at) < _ENSURE_TTL:
+            return True, "表结构已就绪（缓存）"
+        try:
+            conn = get_conn()
+        except Exception as e:
+            return False, f"数据库连接失败：{e}"
     try:
         with conn.cursor() as cur:
             cur.execute(CREATE_TABLE_SQL)
@@ -188,6 +208,7 @@ def ensure_tables():
                 )
             _backfill_merchants(cur)
         conn.commit()
+        _ensured_at = time.time()
         return True, "cs.order / cs.operate_log 表已就绪"
     except Exception as e:
         conn.rollback()
@@ -233,7 +254,7 @@ def _write_log(cur, operate, order_id, goodsname, old_goodsname, operator):
 
 def get_logs(limit=50):
     """查看最近的操作日志（按时间倒序）"""
-    conn = get_conn()
+    conn = get_read_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -483,7 +504,7 @@ def get_orders_by_user(user_id, limit=None):
         sql += " LIMIT %s"
         params.append(int(limit))
 
-    conn = get_conn()
+    conn = get_read_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)
@@ -945,7 +966,7 @@ def product_order_stats(products):
         for pid in id_set
     }
 
-    conn = get_conn()
+    conn = get_read_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1071,7 +1092,7 @@ def _query_orders(user_id=None, limit=1000, where_extra="", params_extra=None):
         sql += " LIMIT %s"
         params.append(int(limit))
 
-    conn = get_conn()
+    conn = get_read_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)

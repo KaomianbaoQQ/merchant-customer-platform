@@ -24,6 +24,11 @@ ENV_MAP = {
     "database.user": "KB_DB_USER",
     "database.host": "KB_DB_HOST",
     "database.port": "KB_DB_PORT",
+    # 读写分离：从库连接（未配置时自动回退到主库，行为与改造前一致）
+    "database.read.host": "KB_DB_READ_HOST",
+    "database.read.port": "KB_DB_READ_PORT",
+    "database.read.user": "KB_DB_READ_USER",
+    "database.read.password": "KB_DB_READ_PASSWORD",
     "mongo.uri": "KB_MONGO_URI",
     "express_tracking.api_key": "KB_EXPRESS_API_KEY",
     "dify_knowledge.api_key": "KB_DIFY_DATASET_KEY",

@@ -17,6 +17,40 @@ DB_CONFIG = _db_config()
 MONGO_CONFIG = _mongo_config()
 
 
+def _read_db_config():
+    """从库配置。未配置 database.read.host 时回退到主库（读写不分离）。"""
+    from .app_config import get
+    host = str(get("database.read.host", "") or "").strip()
+    if not host:
+        return DB_CONFIG
+    return {
+        "host": host,
+        "port": int(get("database.read.port", 3306) or 3306),
+        "user": str(get("database.read.user", DB_CONFIG["user"]) or DB_CONFIG["user"]),
+        "password": str(get("database.read.password", DB_CONFIG["password"])
+                        or DB_CONFIG["password"]),
+        "database": DB_CONFIG["database"],
+        "charset": DB_CONFIG["charset"],
+    }
+
+
+READ_CONFIG = _read_db_config()
+_READ_ENABLED = READ_CONFIG is not DB_CONFIG
+
+
 def get_conn():
-    """获取数据库连接（查询结果以 dict 返回）"""
+    """获取主库连接（查询结果以 dict 返回）。写操作与强一致读一律用此函数。"""
     return pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+
+
+def get_read_conn():
+    """获取读连接：配置了从库则走从库，否则回退主库。
+
+    用于可容忍短暂延迟的读密集查询（列表、统计、画像）。
+    """
+    return pymysql.connect(**READ_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+
+
+def read_enabled():
+    """是否启用了读写分离。"""
+    return _READ_ENABLED

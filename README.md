@@ -532,6 +532,17 @@ GET  /api/v2/orders/async/{id} # 查询 queued / processing / done / failed
 
 底层机制：各节点 Worker 加入同一 Kafka 消费组按分区分摊订单；订单统一落库到 A 的 MySQL；Worker 用 Redis `SET NX` 抢占锁（`poc:claim:<request_id>`，TTL 300 秒）防止 rebalance 时重复落库；每 30 秒上报心跳供 status 查询。手工部署原理见 `分布式/双节点计算部署说明.md`，镜像构建脚本为 `分布式/构建Worker镜像.sh`。注意这只提升计算并发度，MySQL 单点写入仍是吞吐上限。
 
+### 数据库分布：读写分离 + 分表
+
+见 `数据库分布方案.md`。要点：
+
+- **读写分离**：`公共/db_config.py` 提供 `get_read_conn()`，读密集查询（订单列表、统计、日志）走从库，写与强一致读走主库。配置 `KB_DB_READ_HOST` 等环境变量启用，未配置自动回退主库。
+- **下单性能修复**：`ensure_tables()` 加 300 秒 TTL 守卫，不再每单跑 DDL。
+- **分表**：`工具/订单分区.py` 用 MySQL 原生 KEY(user_id) 分区，表名不变、读写 SQL 零改动。工具支持 `check`/`apply`/`rollback`。
+- **主从配置**：`工具/配置主从复制.py` 检查 A 主库状态并生成 B 从库指令。A 的 binlog 已开启。
+
+重要实测：当前压测订单的 `user_id` 全是 `"2"`，分区后全落一片，因此已回滚到未分区状态。分区需真实多用户场景才有意义。真正制约吞吐的是下单链路串行写入，不是存储容量。
+
 ### 第二台机器只跑标准中间件（不提供项目代码）
 
 B 机器只安装 Docker，运行 Kafka 与 Redis 的官方镜像；没有项目代码、`config.json`、密钥或任何业务数据。A 机器保留全部项目代码、API、Worker 和 MySQL。

@@ -58,7 +58,18 @@
     "user": "root",
     "password": "",
     "name": "cs",
-    "charset": "utf8mb4"
+    "charset": "utf8mb4",
+    "_读写分离说明": "read 段留空则自动回退主库；也可用 KB_DB_READ_* 环境变量覆盖",
+    "read": {
+      "host": "",
+      "port": 3306,
+      "user": "",
+      "password": ""
+    },
+    "_分表说明": "MySQL 原生 KEY 分区，表名不变；用 工具/订单分区.py 显式应用",
+    "sharding": {
+      "enabled": false
+    }
   },
   "mongo": {
     "uri": "mongodb://127.0.0.1:27017",
