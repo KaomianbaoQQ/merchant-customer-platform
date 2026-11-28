@@ -25,7 +25,8 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MERCHANT_DIR = os.path.join(ROOT_DIR, "商户界面")
+# 与 公共/store.py 保持同一口径：容器部署时由 KB_DATA_DIR 指向挂载卷
+MERCHANT_DIR = os.environ.get("KB_DATA_DIR") or os.path.join(ROOT_DIR, "商户界面")
 STATE_FILE = os.path.join(MERCHANT_DIR, "platform_state.json")
 
 DEFAULT = {"merchants": {}, "products": {}, "fines": [], "balances": {}, "ledger": []}

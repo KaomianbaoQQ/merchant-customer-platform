@@ -1,0 +1,37 @@
+# 只把运行必需的代码打进镜像；数据、依赖、结果包一律不进
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.pyo
+.DS_Store
+._*
+.idea
+.vscode
+
+# 大件 / 交付物 / 运行期产物
+结果
+备份
+backups
+*.zip
+*.tar
+*.tar.gz
+*.dmg
+
+# 运行期状态与密钥（容器里通过环境变量 / 挂载卷提供）
+config.json
+集群状态.json
+公网状态.json
+公网地址.txt
+*日志.txt
+*.log
+.pytest_cache
+
+# 商户数据与图片走挂载卷，不打进镜像
+商户界面/images
+商户界面/products.json
+商户界面/platform_state.json
+商户界面/chat.json
+商户界面/knowledge_map.json
+售后/admin.json

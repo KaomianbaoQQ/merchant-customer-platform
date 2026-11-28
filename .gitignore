@@ -25,6 +25,8 @@ config.local.json
 .env
 .env.*
 !.env.example
+# 容器部署的模板文件：只有占位符，可以入库
+!.env.docker.example
 
 # 本地密钥 / 证书
 *.pem

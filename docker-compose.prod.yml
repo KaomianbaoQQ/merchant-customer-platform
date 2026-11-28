@@ -1,0 +1,140 @@
+# 商城「一套可重建的部署」：app + MySQL + MongoDB + Redis
+#
+#   cp .env.docker.example .env       # 填口令，改完不要提交
+#   docker compose -f docker-compose.prod.yml up -d --build
+#   docker compose -f docker-compose.prod.yml ps
+#
+# 端口与网络：
+#   · 只有 app 的 8000 发布到宿主机，且限定 127.0.0.1（Cloudflare 隧道从本机转发）
+#   · MySQL / Mongo / Redis 只在 internal 网络里，不发布端口，宿主机也连不进来
+#   · app 额外接入 default 网络，用于访问宿主机上的 Dify 与外部快递接口
+#
+# 与根目录 docker-compose.yml（集群演示用的 redis + kafka）互不影响，可以同时存在。
+name: testmall
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 里设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-cs}
+      # 应用用这个账号连库，不给 root（root 只留作运维/备份用）
+      MYSQL_USER: ${MYSQL_USER:-cs_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 里设置 MYSQL_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks: [internal]
+
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    command: ["--bind_ip_all"]
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.runCommand({ping:1}).ok' >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # 库存预占 / 抢占锁不能因内存压力被淘汰
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb",
+              "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD:?请在 .env 里设置 REDIS_PASSWORD}"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    networks: [internal]
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: testmall-app:${APP_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+      KB_DB_HOST: mysql
+      KB_DB_PORT: "3306"
+      KB_DB_USER: ${MYSQL_USER:-cs_app}
+      KB_DB_PASSWORD: ${MYSQL_PASSWORD}
+      KB_MONGO_URI: mongodb://mongo:27017
+      KB_DATA_DIR: /data
+      KB_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      # 端口只绑 127.0.0.1，容器看到的来源是 docker 网关（172.x）而不是 127.0.0.1。
+      # 打开后「无代理头 = 本机」，商户后台/平台后台在本机仍可访问；
+      # 带 Cf-Ray 的隧道请求依旧按公网处理（只能进顾客商城）。
+      KB_TRUST_LOCAL_NETWORK: "1"
+      # Dify 跑在宿主机时用 host.docker.internal；不用 AI 功能可留空
+      KB_DIFY_BASE_URL: ${KB_DIFY_BASE_URL:-http://host.docker.internal/v1}
+      KB_DIFY_CONSULT_KEY: ${KB_DIFY_CONSULT_KEY:-}
+      KB_DIFY_AFTER_SALES_KEY: ${KB_DIFY_AFTER_SALES_KEY:-}
+      KB_DIFY_ORDER_LOCATE_KEY: ${KB_DIFY_ORDER_LOCATE_KEY:-}
+      KB_DIFY_DATASET_KEY: ${KB_DIFY_DATASET_KEY:-}
+      KB_EXPRESS_API_KEY: ${KB_EXPRESS_API_KEY:-}
+      KB_SMTP_HOST: ${KB_SMTP_HOST:-}
+      KB_SMTP_PORT: ${KB_SMTP_PORT:-}
+      KB_SMTP_USER: ${KB_SMTP_USER:-}
+      KB_SMTP_PASSWORD: ${KB_SMTP_PASSWORD:-}
+    ports:
+      # 只绑回环：局域网与公网都进不来，只有本机 cloudflared 能转发
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    volumes:
+      # 商品 / 资金 / 图片 / 知识库映射都落在这里，重建容器不丢
+      - ./商户界面:/data
+      # 历史商品图片只读挂载，供老图片兜底
+      - ./商品咨询:/app/商品咨询:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/health >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    networks: [internal, default]
+
+networks:
+  internal:
+    internal: true     # 数据面：没有出网能力，只能被 app 访问
+  default: {}
+
+volumes:
+  mysql-data:
+  mongo-data:
+  redis-data:

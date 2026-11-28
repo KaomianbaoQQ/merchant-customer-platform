@@ -31,6 +31,9 @@ ENV_MAP = {
     "database.read.password": "KB_DB_READ_PASSWORD",
     "mongo.uri": "KB_MONGO_URI",
     "express_tracking.api_key": "KB_EXPRESS_API_KEY",
+    # 容器部署时 Dify 通常跑在宿主机：KB_DIFY_BASE_URL=http://host.docker.internal/v1
+    "dify.base_url": "KB_DIFY_BASE_URL",
+    "dify_knowledge.base_url": "KB_DIFY_BASE_URL",
     "dify_knowledge.api_key": "KB_DIFY_DATASET_KEY",
     "dify.workflows.order_locate.api_key": "KB_DIFY_ORDER_LOCATE_KEY",
     "dify.workflows.after_sales.api_key": "KB_DIFY_AFTER_SALES_KEY",

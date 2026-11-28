@@ -47,7 +47,12 @@ def _load_config():
             cfg = json.load(f)
     except Exception:
         cfg = {}
-    return cfg.get("dify_knowledge") or {}
+    section = dict(cfg.get("dify_knowledge") or {})
+    # 容器部署时 Dify 在宿主机，用 KB_DIFY_BASE_URL 覆盖地址
+    env_base = os.environ.get("KB_DIFY_BASE_URL", "").strip()
+    if env_base and not section.get("base_url"):
+        section["base_url"] = env_base
+    return section
 
 def get_knowledge_settings():
     """读取全部知识库相关配置，返回 dict。"""
@@ -56,7 +61,12 @@ def get_knowledge_settings():
     api_key = str(cfg.get("api_key") or "").strip()
     dataset_id = str(cfg.get("dataset_id") or "").strip()
 
-    map_file = str(cfg.get("map_file") or "商户界面/knowledge_map.json").strip()
+    # 默认落在可写数据目录（容器部署时是挂载卷），与商品 JSON 同一处
+    default_map = os.path.join(
+        os.environ.get("KB_DATA_DIR") or os.path.join(ROOT_DIR, "商户界面"),
+        "knowledge_map.json",
+    )
+    map_file = str(cfg.get("map_file") or default_map).strip()
     if not map_file.startswith("/"):
         map_file = os.path.join(ROOT_DIR, map_file)
 

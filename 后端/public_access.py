@@ -85,10 +85,34 @@ def client_ip():
     return request.remote_addr or ""
 
 
+def _trust_local_network():
+    """是否把「没有代理头」的请求一律视为本机（容器部署时需要）。
+
+    容器里 app 只把 8000 绑到宿主机 127.0.0.1，宿主机浏览器与 cloudflared 都从
+    docker 网关（172.x）进来，remote_addr 不再是 127.0.0.1。此时：
+      · 带 Cf-Ray / Cf-Connecting-Ip  → 走隧道，是公网
+      · 什么都不带                    → 只能是宿主机本机（局域网连不到这个端口）
+    因此打开此开关后，「无代理头 = 本机」。
+    """
+    env = str(os.environ.get("KB_TRUST_LOCAL_NETWORK") or "").strip().lower()
+    if env:
+        return env not in ("false", "0", "no", "off")
+    try:
+        from 公共 import app_config
+        val = app_config.get("access.trust_local_network", False)
+        if isinstance(val, str):
+            return val.strip().lower() not in ("false", "0", "no", "off", "")
+        return bool(val)
+    except Exception:
+        return False
+
+
 def is_external():
     """请求是否来自本机以外（公网隧道 / 局域网其它设备）。"""
     if any(request.headers.get(h) for h in PROXY_HEADERS):
         return True
+    if _trust_local_network():
+        return False
     return client_ip() not in LOOPBACK
 
 

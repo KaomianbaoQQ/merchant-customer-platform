@@ -34,7 +34,9 @@ from 公共.chat_store import (  # noqa: F401
 )
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MERCHANT_DIR = os.path.join(ROOT_DIR, "商户界面")
+# 可写数据目录：默认项目内的 商户界面/；容器部署时用 KB_DATA_DIR 指向挂载卷，
+# 这样容器可以随时重建，商品/资金/图片仍在宿主机（或命名卷）里。
+MERCHANT_DIR = os.environ.get("KB_DATA_DIR") or os.path.join(ROOT_DIR, "商户界面")
 DATA_FILE = os.path.join(MERCHANT_DIR, "products.json")
 CHAT_FILE = os.path.join(MERCHANT_DIR, "chat.json")
 UPLOAD_IMAGE_DIR = os.path.join(MERCHANT_DIR, "images")
