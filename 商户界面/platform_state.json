@@ -9,7 +9,13 @@
       "disabled_offline_pids": []
     }
   },
-  "products": {},
+  "products": {
+    "test-20261112153420": {
+      "offline": true,
+      "reason": "早期占位商品",
+      "time": "2026-11-28 19:09:01"
+    }
+  },
   "fines": [
     {
       "merchant_id": "1",

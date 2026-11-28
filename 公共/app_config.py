@@ -47,13 +47,23 @@ ENV_MAP = {
 DEFAULT_DIFY_BASE_URL = "http://localhost/v1"
 
 _cache = None
+_mtime = None
 
 
 def load(force=False):
-    """读取 config.json；不存在时返回空 dict（不抛异常，便于首次运行提示用户配置）。"""
-    global _cache
-    if _cache is not None and not force:
-        return _cache
+    """读取 config.json；不存在时返回空 dict（不抛异常，便于首次运行提示用户配置）。
+
+    config.json 改动后自动生效（按文件修改时间判断），不用重启后端 ——
+    公网部署时改限流、白名单这类参数是高频操作，重启服务代价太大。
+    """
+    global _cache, _mtime
+    if not force:
+        try:
+            mtime = os.path.getmtime(CONFIG_PATH)
+        except OSError:
+            mtime = None
+        if _cache is not None and mtime == _mtime:
+            return _cache
     data = {}
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -64,6 +74,10 @@ def load(force=False):
         print(f"⚠️ config.json 读取失败（已按空配置继续）：{e}")
         data = {}
     _cache = data if isinstance(data, dict) else {}
+    try:
+        _mtime = os.path.getmtime(CONFIG_PATH)
+    except OSError:
+        _mtime = None
     return _cache
 
 

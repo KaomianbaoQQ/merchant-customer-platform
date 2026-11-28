@@ -173,6 +173,18 @@
   .join-box h3 { margin: 12px 0 6px; font-size: 13px; color: #5a6472; display: flex; align-items: center; gap: 8px; }
   .join-box pre { margin: 0; background: #f6f8fc; border: 1px solid #e3e8f2; border-radius: 8px; padding: 10px 12px;
     font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow: auto; }
+  /* 公网访问页 */
+  .pub-url-box { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 12px 0 8px;
+    background: #f6f8fc; border: 1px solid #e3e8f2; border-radius: 10px; padding: 12px 14px; }
+  .pub-url { flex: 1; min-width: 260px; font-size: 14.5px; word-break: break-all;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .pub-url a { color: #4b6cf5; text-decoration: none; }
+  .pub-url a:hover { text-decoration: underline; }
+  .pub-log { margin-top: 14px; }
+  .pub-log summary { cursor: pointer; font-size: 13px; color: #5a6472; }
+  .pub-log pre { margin: 8px 0 0; background: #f6f8fc; border: 1px solid #e3e8f2; border-radius: 8px;
+    padding: 10px 12px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all;
+    max-height: 220px; overflow: auto; }
   .btn:disabled { opacity: .5; cursor: not-allowed; }
   .tiny { font-size: 12px; color: #96a0b2; font-weight: 400; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
@@ -264,6 +276,7 @@
     <div class="alert-banner" id="alertBanner"></div>
     <section data-tab="overview" class="tab-panel"></section>
     <section data-tab="cluster" class="tab-panel" hidden></section>
+  <section data-tab="public" class="tab-panel" hidden></section>
     <section data-tab="arbitration" class="tab-panel" hidden></section>
     <section data-tab="merchants" class="tab-panel" hidden></section>
     <section data-tab="applications" class="tab-panel" hidden></section>
@@ -304,6 +317,7 @@ const API = API_ORIGIN + '/api/platform';
 const TABS = [
   ['overview', '总览'],
   ['cluster', '集群数据'],
+  ['public', '公网访问'],
   ['arbitration', '仲裁处理'],
   ['merchants', '商家管理'],
   ['applications', '商户审核'],
@@ -431,10 +445,11 @@ function renderTabs() {
 async function switchTab(key) {
   currentTab = key;
   stopClusterAuto();
+  stopPublicAuto();
   document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.key === key));
   document.querySelectorAll('.tab-panel').forEach(p => { p.hidden = p.dataset.tab !== key; });
   const loaders = {
-    overview: loadOverview, cluster: loadCluster,
+    overview: loadOverview, cluster: loadCluster, public: loadPublic,
     arbitration: loadArbitration, merchants: loadMerchants,
     applications: loadApplications, audit: loadAuditLogs,
     products: loadProducts, users: loadUsers, analytics: loadAnalytics,
@@ -650,6 +665,141 @@ async function loadOverview(box) {
   panel(box, `<div class="cards">${cards.map(([t, n]) =>
     `<div class="card${t === '仲裁待处理' && Number(n) > 0 ? ' card-alert' : ''}"><div class="label">${t}</div><div class="num">${n}</div></div>`
   ).join('')}</div>`);
+}
+
+/* ---------------- 公网访问 ---------------- */
+const PUBLIC_REFRESH_MS = 5000;
+let publicTimer = null;
+let publicLoading = false;
+
+function stopPublicAuto() {
+  if (publicTimer) { clearInterval(publicTimer); publicTimer = null; }
+}
+
+async function loadPublic(box) {
+  stopPublicAuto();
+  await renderPublic(true, box);
+  if (currentTab === 'public') {
+    publicTimer = setInterval(() => renderPublic(false), PUBLIC_REFRESH_MS);
+  }
+}
+
+async function renderPublic(initial, box) {
+  box = box || document.querySelector('.tab-panel[data-tab="public"]');
+  if (!box) return;
+  if (!initial && document.hidden) return;
+  if (publicLoading) return;
+  publicLoading = true;
+  try {
+    const d = await api('/public');
+    if (currentTab !== 'public') return;
+    box.innerHTML = publicHtml(d);
+  } catch (e) {
+    if (initial) box.innerHTML = '<div class="empty">公网状态读取失败：' + esc(e.message) + '</div>';
+  } finally {
+    publicLoading = false;
+  }
+}
+
+function publicHtml(d) {
+  const on = !!d.url;
+  const headTag = on
+    ? (d.running ? '<span class="tag ok">已发布</span>' : '<span class="tag warn">地址已失效</span>')
+    : '<span class="tag">未开启</span>';
+  const backendTag = d.backend === 'ok'
+    ? '<span class="tag ok">正常</span>'
+    : '<span class="tag danger">未响应</span>';
+  const startBtn = '<button class="btn btn-ok" onclick="publicAction(\'start\')"'
+    + (d.running ? ' disabled' : '') + '>开启公网</button>';
+  const stopBtn = '<button class="btn btn-danger" onclick="publicAction(\'stop\')"'
+    + (d.running ? '' : ' disabled') + '>关闭公网</button>';
+
+  let alerts = '';
+  if (on && d.backend !== 'ok') {
+    alerts += '<div class="cluster-alert danger"><b>本机后端没响应</b>：公网地址能打开，但会返回 502。'
+      + '先确认后端在跑（双击「一键启动全部.command」，或 <code>python main.py</code>）。</div>';
+  }
+  if (!d.stable && on) {
+    alerts += '<div class="cluster-alert warn"><b>当前是临时地址</b>：Cloudflare 快速隧道，服务或电脑重启后会换一个网址。'
+      + '想要固定域名，可一次性打开 <a href="' + d.funnel_hint + '" target="_blank" rel="noreferrer">Tailscale Funnel 开关</a>'
+      + '，再执行 <code>python 工具/公网服务.py start --provider funnel</code>。</div>';
+  }
+  if (d.error) {
+    alerts += '<div class="cluster-alert warn">' + esc(d.error) + '</div>';
+  }
+
+  const urlRow = on
+    ? '<div class="pub-url-box">'
+      + '<div class="pub-url"><a href="' + esc(d.url) + '" target="_blank" rel="noreferrer">' + esc(d.url) + '</a></div>'
+      + '<button class="btn btn-primary" onclick="copyPublicUrl()">复制链接</button>'
+      + '</div>'
+      + '<div class="tiny">发给别人 / 手机扫码即可打开顾客商城；商家后台与平台管理仍然只限本机。</div>'
+    : '<div class="empty">还没有对外地址。点右上「开启公网」即可，首次约 10–60 秒。</div>';
+
+  const log = d.log_tail
+    ? '<details class="pub-log"><summary>最近日志</summary><pre>' + esc(d.log_tail) + '</pre></details>'
+    : '';
+
+  return `<div class="panel cluster-head">
+    <div class="cluster-toolbar">
+      <div>
+        <h2>公网访问 ${headTag}</h2>
+        <div class="tiny">通道：${esc(d.provider_label || '未开启')}　本机后端：${backendTag}${
+          d.since ? '　开始于 ' + esc(d.since) : ''}</div>
+      </div>
+      <div class="row-actions">${startBtn}${stopBtn}<button class="btn" onclick="renderPublic(true)">刷新</button></div>
+    </div>
+    ${alerts}
+    ${urlRow}
+    <div class="kv kv-2" style="margin-top:14px">
+      <div><b>访问范围</b>：顾客商城全部页面与接口（含商品图片）</div>
+      <div><b>不对外</b>：商家后台 /merchant、平台管理 /platform、集群接口</div>
+      <div><b>登录要求</b>：游客可浏览商品，下单 / 订单 / 售后需登录</div>
+      <div><b>隧道实现</b>：工具/公网服务.py（掉线自动重连，关闭终端不影响）</div>
+    </div>
+    ${log}
+  </div>`;
+}
+
+function copyPublicUrl() {
+  const a = document.querySelector('.pub-url a');
+  const url = a ? a.textContent.trim() : '';
+  if (!url) return;
+  const done = () => toast('公网地址已复制');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).then(done, () => {
+      const ta = document.createElement('textarea');
+      ta.value = url; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove(); done();
+    });
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = url; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); ta.remove(); done();
+  }
+}
+
+async function publicAction(action) {
+  if (action === 'stop' && !confirm('关闭公网访问？外部将立即打不开商城（本机访问不受影响）。')) return;
+  const btns = document.querySelectorAll('.tab-panel[data-tab="public"] button');
+  btns.forEach(b => b.disabled = true);
+  try {
+    const d = await api('/public/' + action, { method: 'POST', body: {} });
+    toast(d.message || '已提交');
+    setTimeout(() => renderPublic(false), action === 'start' ? 2000 : 800);
+    if (action === 'start') {
+      // 隧道建好前会有十几秒没有地址，多刷几次
+      let n = 0;
+      const t = setInterval(() => {
+        n += 1;
+        renderPublic(false);
+        if (n >= 20) clearInterval(t);
+      }, 3000);
+    }
+  } catch (e) {
+    toast('操作失败：' + e.message);
+    btns.forEach(b => b.disabled = false);
+  }
 }
 
 /* ---------------- 集群数据 ---------------- */

@@ -63,3 +63,8 @@ cs_dump.sql
 商户界面/chat.json
 商户界面/.store.lock
 商户界面/images/
+
+# 公网隧道运行期产物（含临时地址与访问日志，不是源码）
+公网日志.txt
+公网状态.json
+后端日志.txt

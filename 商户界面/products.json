@@ -25,5 +25,534 @@
         "price": 1.0
       }
     ]
+  },
+  {
+    "id": "P_EARBUDS",
+    "name": "澄音 Air 主动降噪头戴耳机",
+    "tag": "数码",
+    "price": 899,
+    "desc": "42dB 深度降噪，40mm 复合振膜单元，单次续航 40 小时，支持双设备无缝切换。",
+    "images": [
+      "p_earbuds.jpg"
+    ],
+    "img": "p_earbuds.jpg",
+    "specs": [
+      [
+        "降噪深度",
+        "42dB"
+      ],
+      [
+        "续航",
+        "40 小时（含充电盒）"
+      ],
+      [
+        "连接",
+        "蓝牙 5.3 / 双设备"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_EARBUDS::f1f195265ddb",
+        "name": "云白",
+        "price": 899.0
+      },
+      {
+        "sku_id": "P_EARBUDS::c1ca9d8fc4eb",
+        "name": "墨黑",
+        "price": 899.0
+      }
+    ]
+  },
+  {
+    "id": "P_LAPTOP",
+    "name": "星岚 Book 14 轻薄笔记本",
+    "tag": "数码",
+    "price": 5299,
+    "desc": "14 英寸 2.8K 高色域屏，全金属机身仅 1.28kg，双风扇四热管散热，65W PD 快充。",
+    "images": [
+      "p_laptop.jpg"
+    ],
+    "img": "p_laptop.jpg",
+    "specs": [
+      [
+        "屏幕",
+        "14 英寸 2.8K 90Hz"
+      ],
+      [
+        "重量",
+        "1.28kg"
+      ],
+      [
+        "接口",
+        "雷电4 ×2 / USB-A / HDMI"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_LAPTOP::ad976bcd2258",
+        "name": "16G+512G 银灰",
+        "price": 5299.0
+      },
+      {
+        "sku_id": "P_LAPTOP::5f86e51012c4",
+        "name": "16G+1T 银灰",
+        "price": 5999.0
+      },
+      {
+        "sku_id": "P_LAPTOP::468f3968ced1",
+        "name": "32G+1T 深空黑",
+        "price": 7299.0
+      }
+    ]
+  },
+  {
+    "id": "P_KEYBOARD",
+    "name": "静白 87 键机械键盘",
+    "tag": "数码",
+    "price": 399,
+    "desc": "87 键紧凑布局，Gasket 结构多层消音，全键热插拔，有线 / 蓝牙 / 2.4G 三模连接。",
+    "images": [
+      "p_keyboard.jpg"
+    ],
+    "img": "p_keyboard.jpg",
+    "specs": [
+      [
+        "配列",
+        "87 键"
+      ],
+      [
+        "轴体",
+        "静音红轴"
+      ],
+      [
+        "连接",
+        "三模"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_KEYBOARD::b92f5886ccd8",
+        "name": "奶油白 / 静音红轴",
+        "price": 399.0
+      },
+      {
+        "sku_id": "P_KEYBOARD::018f73f5a490",
+        "name": "星空灰 / 静音茶轴",
+        "price": 419.0
+      }
+    ]
+  },
+  {
+    "id": "P_MONITOR",
+    "name": "澄光 27 英寸 2K 显示器",
+    "tag": "数码",
+    "price": 1099,
+    "desc": "27 英寸 IPS 面板，2560×1440 分辨率，出厂校色 ΔE<2，三面窄边，支持 75×75 壁挂。",
+    "images": [
+      "p_monitor.jpg"
+    ],
+    "img": "p_monitor.jpg",
+    "specs": [
+      [
+        "尺寸",
+        "27 英寸"
+      ],
+      [
+        "分辨率",
+        "2560×1440"
+      ],
+      [
+        "色域",
+        "99% sRGB"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_MONITOR::e4319f1aa4fa",
+        "name": "2K / 75Hz",
+        "price": 1099.0
+      },
+      {
+        "sku_id": "P_MONITOR::f8126b813ccf",
+        "name": "2K / 165Hz 电竞版",
+        "price": 1499.0
+      }
+    ]
+  },
+  {
+    "id": "P_TUMBLER",
+    "name": "恒温 316 不锈钢保温杯",
+    "tag": "家居",
+    "price": 129,
+    "desc": "316 食品级不锈钢内胆，真空双层锁温，12 小时保温 / 24 小时保冷，一键弹盖单手可开。",
+    "images": [
+      "p_tumbler.jpg"
+    ],
+    "img": "p_tumbler.jpg",
+    "specs": [
+      [
+        "容量",
+        "450ml"
+      ],
+      [
+        "材质",
+        "316 不锈钢"
+      ],
+      [
+        "保温",
+        "12 小时 ≥55℃"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_TUMBLER::d79b1f1b905a",
+        "name": "450ml / 雾白",
+        "price": 129.0
+      },
+      {
+        "sku_id": "P_TUMBLER::afb0fee242d9",
+        "name": "600ml / 曜黑",
+        "price": 149.0
+      }
+    ]
+  },
+  {
+    "id": "P_MUG",
+    "name": "陶白 手作陶瓷马克杯",
+    "tag": "家居",
+    "price": 79,
+    "desc": "高温柴烧釉面，每一只纹理都略有不同，380ml 日常容量，可微波、可进洗碗机。",
+    "images": [
+      "p_mug.jpg"
+    ],
+    "img": "p_mug.jpg",
+    "specs": [
+      [
+        "容量",
+        "380ml"
+      ],
+      [
+        "材质",
+        "高温陶瓷"
+      ],
+      [
+        "适用",
+        "微波炉 / 洗碗机"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_MUG::a0ef5299859d",
+        "name": "380ml / 米白",
+        "price": 79.0
+      },
+      {
+        "sku_id": "P_MUG::e7562626f788",
+        "name": "500ml / 米白",
+        "price": 99.0
+      }
+    ]
+  },
+  {
+    "id": "P_BEDDING",
+    "name": "舒棉 60 支长绒棉四件套",
+    "tag": "家居",
+    "price": 599,
+    "desc": "60 支贡缎长绒棉，活性印染不褪色，被套四角固定带，含被套 / 床单 / 枕套 ×2。",
+    "images": [
+      "p_bedding.jpg"
+    ],
+    "img": "p_bedding.jpg",
+    "specs": [
+      [
+        "材质",
+        "60 支长绒棉"
+      ],
+      [
+        "工艺",
+        "贡缎活性印染"
+      ],
+      [
+        "件数",
+        "四件套"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_BEDDING::c5d741ffb40e",
+        "name": "1.5m 床 / 月白",
+        "price": 549.0
+      },
+      {
+        "sku_id": "P_BEDDING::e1f72ee6ed25",
+        "name": "1.8m 床 / 月白",
+        "price": 599.0
+      },
+      {
+        "sku_id": "P_BEDDING::a92b59bbcf53",
+        "name": "2.0m 床 / 雾蓝",
+        "price": 649.0
+      }
+    ]
+  },
+  {
+    "id": "P_TSHIRT",
+    "name": "云致 纯棉宽松短袖 T 恤",
+    "tag": "服饰",
+    "price": 129,
+    "desc": "新疆长绒棉 32 支双面针织，克重 190g，领口双层罗纹不易变形，男女同款宽松版型。",
+    "images": [
+      "p_tshirt.jpg"
+    ],
+    "img": "p_tshirt.jpg",
+    "specs": [
+      [
+        "面料",
+        "100% 长绒棉"
+      ],
+      [
+        "克重",
+        "190g"
+      ],
+      [
+        "版型",
+        "宽松直筒"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_TSHIRT::4e703cf59981",
+        "name": "白色 / M",
+        "price": 129.0
+      },
+      {
+        "sku_id": "P_TSHIRT::90ba276c311b",
+        "name": "白色 / L",
+        "price": 129.0
+      },
+      {
+        "sku_id": "P_TSHIRT::72904fa40186",
+        "name": "黑色 / L",
+        "price": 129.0
+      },
+      {
+        "sku_id": "P_TSHIRT::b8151f2ff398",
+        "name": "黑色 / XL",
+        "price": 129.0
+      }
+    ]
+  },
+  {
+    "id": "P_BACKPACK",
+    "name": "轻野 城市通勤双肩包",
+    "tag": "箱包",
+    "price": 329,
+    "desc": "20L 容量，可放 16 英寸笔记本，防泼水面料，背部透气蜂窝，隐藏式防盗口袋。",
+    "images": [
+      "p_backpack.jpg"
+    ],
+    "img": "p_backpack.jpg",
+    "specs": [
+      [
+        "容量",
+        "20L"
+      ],
+      [
+        "适配",
+        "16 英寸笔记本"
+      ],
+      [
+        "面料",
+        "防泼水尼龙"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_BACKPACK::ad96c2ff2bef",
+        "name": "曜石黑",
+        "price": 329.0
+      },
+      {
+        "sku_id": "P_BACKPACK::b61dc165676c",
+        "name": "雾霾灰",
+        "price": 329.0
+      }
+    ]
+  },
+  {
+    "id": "P_COFFEE",
+    "name": "山见 手冲挂耳咖啡 10 包",
+    "tag": "食品",
+    "price": 69,
+    "desc": "云南与埃塞俄比亚豆拼配，下单后现磨充氮锁鲜，冷萃热冲皆宜，单包 10g。",
+    "images": [
+      "p_coffee.jpg"
+    ],
+    "img": "p_coffee.jpg",
+    "specs": [
+      [
+        "规格",
+        "10g × 10 包"
+      ],
+      [
+        "保质期",
+        "9 个月"
+      ],
+      [
+        "冲泡",
+        "冷萃 / 热冲"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_COFFEE::518d75a3751f",
+        "name": "中度烘焙",
+        "price": 69.0
+      },
+      {
+        "sku_id": "P_COFFEE::cd3a906ec913",
+        "name": "深度烘焙",
+        "price": 69.0
+      },
+      {
+        "sku_id": "P_COFFEE::855d4d889cad",
+        "name": "混合装（各 5 包）",
+        "price": 79.0
+      }
+    ]
+  },
+  {
+    "id": "P_CLEANSER",
+    "name": "净研 氨基酸洁面乳",
+    "tag": "美妆个护",
+    "price": 89,
+    "desc": "椰油酰甘氨酸钾配方，pH 5.5 弱酸性，无皂基无香精，敏感肌可用，120g。",
+    "images": [
+      "p_cleanser.jpg"
+    ],
+    "img": "p_cleanser.jpg",
+    "specs": [
+      [
+        "净含量",
+        "120g"
+      ],
+      [
+        "pH",
+        "5.5"
+      ],
+      [
+        "肤质",
+        "敏感肌适用"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_CLEANSER::e865caa68f43",
+        "name": "120g 单支",
+        "price": 89.0
+      },
+      {
+        "sku_id": "P_CLEANSER::40c94d7b6805",
+        "name": "120g × 2 支装",
+        "price": 159.0
+      }
+    ]
+  },
+  {
+    "id": "P_NOTEBOOK",
+    "name": "晨读 A5 横线笔记本",
+    "tag": "文具",
+    "price": 29,
+    "desc": "100g 米黄道林纸不洇墨，180° 平摊锁线装订，A5 尺寸 148×210mm，共 160 页。",
+    "images": [
+      "p_notebook.jpg"
+    ],
+    "img": "p_notebook.jpg",
+    "specs": [
+      [
+        "尺寸",
+        "A5"
+      ],
+      [
+        "页数",
+        "160 页"
+      ],
+      [
+        "纸张",
+        "100g 米黄"
+      ]
+    ],
+    "owner_id": "1",
+    "owner_name": "演示小店",
+    "views": 0,
+    "updated_at": "2026-11-28 19:09:01",
+    "created_at": "2026-11-28 19:09:01",
+    "skus": [
+      {
+        "sku_id": "P_NOTEBOOK::2d2c1ad27249",
+        "name": "单本 / 燕麦色",
+        "price": 29.0
+      },
+      {
+        "sku_id": "P_NOTEBOOK::46b3c47b7fa9",
+        "name": "三本装（三色）",
+        "price": 79.0
+      }
+    ]
   }
 ]

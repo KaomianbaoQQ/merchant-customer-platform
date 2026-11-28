@@ -20,12 +20,13 @@
 
 | 双击                | 做什么                                                          |
 | ----------------- | ------------------------------------------------------------ |
-| `一键启动全部.command`  | **全部**：Dify（Docker）+ MongoDB + 后端 + 打开顾客商城 / 商家后台 / 平台管理三个页面 |
+| `一键启动全部.command`  | **全部**：Dify（Docker）+ MongoDB + 后端 + 集群 + 公网隧道，再打开顾客商城 / 商家后台 / 平台管理三个页面 |
 | `启动.command`      | 只启动后端并打开统一入口页（不想开 Docker 时用）                                 |
-| `工具/公网访问.command` | 把顾客商城发布到公网（公网地址由它打印）                                         |
+| `工具/公网访问.command` | 单独把顾客商城发布到公网（常驻，关窗口不断）                                      |
 
 「一键启动全部.command」做的事：Docker 没开就先拉起来 → 在 `~/dify/docker` 跑  
-`docker compose up -d` → 等 Dify 响应 → 后端 8000 没在跑就启动 → 打开三个页面。  
+`docker compose up -d` → 等 Dify 响应 → 后端 8000 没在跑就启动 → 集群（种子 + 本机 Worker）
+没在跑就拉起 → 开启公网隧道并打印对外地址 → 打开三个页面。  
 Dify 装在别处时先 `export DIFY_DIR=/你的/dify/docker`。
 
 ### 手动启动
@@ -68,22 +69,23 @@ python3 -m venv .venv
 ### 公网访问（让不同网络的人打开顾客商城）
 
 ```bash
-brew install cloudflared              # 已装可跳过
-# 直接双击「工具/公网访问.command」即可：后端没在跑会顺手拉起
+.venv/bin/python 工具/公网服务.py start     # 开启并打印对外地址（已在跑就直接打印）
+.venv/bin/python 工具/公网服务.py status    # 地址 / 通道 / 守护进程 / 后端
+.venv/bin/python 工具/公网服务.py stop      # 关闭公网访问
 ```
 
-**公网地址只由「工具/公网访问.command」的终端窗口打印**（形如  
-`https://xxx.trycloudflare.com`，框在 `===` 中间），把它发给别人，对方就能打开顾客商城。  
-注意 `启动.command`、`一键启动全部.command` 只管本地的 Dify / 后端 / 页面，**都不显示公网地址**。
-
-- 前端页面在 http/https 下用**同源**地址调后端，所以经隧道访问时接口自动走同一域名，无需改代码；
-- **Dify（80）、MySQL（3306）仍只在本机运行**：隧道的请求先到 8000 的 Flask，  
-  再由后端在本机调用 Dify（`客服/workflow.py`、`售后/workflow.py`），外部拿不到 Dify 地址与密钥；
-- `后端/public_access.py` 再叠一层白名单：外网只能访问 `/`（顾客商城）、`/images/*` 与顾客侧接口  
-  （products / login / register / orders / addresses / returns / chat / consult / after-sales / logistics），  
-  商户后台 `/merchant`、平台管理 `/platform`、`/api/merchant/*`、`/api/platform/*` 一律 403；  
-  本机 `127.0.0.1` 不受限制，商户与平台界面照常用（局域网其它设备按“外部”处理）；
-- 隧道地址每次重启都会变；要固定域名需 Cloudflare 账号 + 自有域名（`cloudflared tunnel login` 后建命名隧道）。
+- **常驻守护**：`工具/公网服务.py` 把隧道做成后台服务，关掉终端不断、掉线自动重连，
+  后端挂了约 30 秒内自动拉起；地址与状态在 `公网状态.json`，日志在 `公网日志.txt`。
+- **三个入口**：`一键启动全部.command`（启动完自动开启并打印地址）、
+  `工具/公网访问.command`（旧入口，双击即开）、平台管理 →「公网访问」（看地址 / 复制 / 开关 / 看日志）。
+- 访问路径：`公网 → Cloudflare 隧道 → 本机 8000`。**Dify（80）、MySQL（3306）、MongoDB（27017）不对外**；
+  接口在同源下自动走隧道域名，前端无需改代码。
+- 安全边界：`后端/public_access.py` 只放行顾客商城；`/merchant`、`/platform`、`/api/merchant/*`、
+  `/api/platform/*` 从公网访问一律 403，本机 `127.0.0.1` 不受限（局域网其它设备按“外部”处理）。
+  详细清单见 [公网部署说明.md](公网部署说明.md)。
+- 游客可以直接浏览商品（`access.public_read_paths = ["/api/products"]`），下单 / 订单 / 售后仍需登录。
+- 快速隧道的地址每次重启都会变；要固定域名用 Tailscale Funnel 或 Cloudflare 命名隧道，
+  步骤见 [公网部署说明.md](公网部署说明.md) 第三节。
 
 ### 全站准入控制（默认开启）
 

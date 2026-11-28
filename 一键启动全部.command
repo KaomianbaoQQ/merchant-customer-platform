@@ -6,7 +6,7 @@
 #   - 后端：8000 端口没在跑就启动（本窗口关闭时会一并停掉）
 #   - 集群：A 的种子服务（8899）+ 本机 Worker 没在跑就后台拉起，之后可在平台管理页增减节点
 #   - 三个网页：顾客商城 / 商家后台 / 平台管理 各开一个标签页
-#   - 公网访问：需要时再双击「工具/公网访问.command」
+#   - 公网访问：常驻隧道没在跑就后台开启，前台打印对外地址
 #
 # 可临时换位置/端口： DIFY_DIR=/别的/dify/docker PORT=8001 双击前先 export
 cd "$(dirname "$0")" || exit 1
@@ -20,6 +20,16 @@ PORT="${PORT:-8000}"
 DIFY_DIR="${DIFY_DIR:-$HOME/dify/docker}"
 DIFY_URL="${DIFY_URL:-http://localhost/}"
 LOCAL="http://127.0.0.1:${PORT}"
+
+if [ -x ".venv/bin/python" ]; then
+  PY=".venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PY="$(command -v python3)"
+else
+  echo "❌ 未找到 python3，请先安装 Python 3"
+  read -r -p "按回车键关闭…" _
+  exit 1
+fi
 
 PID=""
 cleanup() { [ -n "${PID}" ] && kill ${PID} 2>/dev/null; }
@@ -107,16 +117,6 @@ fi
 if curl -s --noproxy '*' -m 2 "${LOCAL}/api/health" >/dev/null 2>&1; then
   echo "✅ 后端已在运行（不在本窗口，关掉本窗口不影响它）"
 else
-  if [ -x ".venv/bin/python" ]; then
-    PY=".venv/bin/python"
-  elif command -v python3 >/dev/null 2>&1; then
-    PY="$(command -v python3)"
-  else
-    echo "❌ 未找到 python3，请先安装 Python 3"
-    read -r -p "按回车键关闭…" _
-    exit 1
-  fi
-
   echo "正在启动后端（端口 ${PORT}）…"
   "$PY" -u main.py &
   PID=$!
@@ -160,7 +160,17 @@ else
   echo "   随时执行： 集群 status"
 fi
 
-# ---------- 6. 三个网页 ----------
+# ---------- 6. 公网访问（常驻隧道）----------
+# 已经在跑就直接读地址；没跑则开启（Cloudflare 快速隧道，约 10–60 秒）
+echo "正在检查公网通道…"
+PUB_URL="$("$PY" 工具/公网服务.py start 2>/dev/null | tail -n 1)"
+if [ -n "${PUB_URL}" ]; then
+  echo "✅ 公网已发布：${PUB_URL}"
+else
+  echo "⚠️ 公网通道没开起来，可在平台管理 →「公网访问」重试，或看 公网日志.txt"
+fi
+
+# ---------- 7. 三个网页 ----------
 open "${LOCAL}/" "${LOCAL}/merchant" "${LOCAL}/platform"
 
 echo ""
@@ -169,7 +179,7 @@ echo "商家后台： ${LOCAL}/merchant"
 echo "平台管理： ${LOCAL}/platform   （管理员 admin / 12345，内含「集群数据」页）"
 echo "集群状态： http://127.0.0.1:8899/"
 echo "Dify：     ${DIFY_URL}"
-echo "公网访问： 需要时再双击「工具/公网访问.command」"
+echo "公网访问： ${PUB_URL:-未开启（平台管理 →「公网访问」可一键开启）}"
 echo ""
 
 if [ -n "${PID}" ]; then

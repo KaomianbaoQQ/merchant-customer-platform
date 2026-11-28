@@ -13,6 +13,7 @@ from .chat import bp as merchant_chat_bp
 from .merchant import bp as merchant_admin_bp
 from .platform import bp as platform_bp
 from .cluster import bp as cluster_bp
+from .public_web import bp as public_web_bp
 from .reviews import bp as reviews_bp
 from .analytics import bp as analytics_bp
 from .cart import bp as cart_bp
@@ -35,6 +36,7 @@ ALL_BLUEPRINTS = (
     merchant_admin_bp,
     platform_bp,
     cluster_bp,
+    public_web_bp,
     reviews_bp,
     analytics_bp,
     cart_bp,

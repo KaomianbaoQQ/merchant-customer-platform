@@ -13,7 +13,7 @@
     "chat_daily_quota": 30,
     "login_per_minute": 10,
     "register_per_hour": 5,
-    "public_read_paths": [],
+    "public_read_paths": ["/api/products"],
     "identity_cache_seconds": 2
   },
   "ip_guard": {
