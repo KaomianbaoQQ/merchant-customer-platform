@@ -396,6 +396,29 @@ def _is_tailnet_ip(ip):
     return 64 <= int(parts[1]) <= 127
 
 
+def _tailnet_peers():
+    """解析 tailscale status，返回 [(ip, host, os, state)]；没有 tailscale 时返回 []。
+
+    用于 status：区分「对方没连 Tailscale」和「连上了但还没加入集群」，
+    这两种情况的处理方式完全不同。
+    """
+    exe = _which("tailscale")
+    if not exe:
+        return []
+    try:
+        r = subprocess.run([exe, "status"], capture_output=True, text=True, timeout=10)
+        out = (r.stdout or "") + (r.stderr or "")
+    except Exception:
+        return []
+    peers = []
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 5 or not _is_tailnet_ip(f[0]):
+            continue
+        peers.append((f[0], f[1], f[3], " ".join(f[4:])))
+    return peers
+
+
 def _tailscale_installed():
     if _which("tailscale"):
         return True
@@ -440,6 +463,54 @@ def _ensure_tailscale():
     _log("仍未拿到 Tailscale 地址（可能未登录）。本机部署不受影响，"
          "但其他机器要加入必须连到同一个 Tailnet。")
     return _advertise_ip()
+
+
+def _start_tailscale_keeper(advertise):
+    """后台守护：A 的 Tailscale 掉线（休眠、断网、登出）时自动重连。
+
+    A 是唯一持状态、唯一对外的节点，它一掉线整条加入链路就断。这里每 60 秒
+    查一次 `tailscale ip -4`，拿不到地址就按平台把客户端拉起来。
+    """
+    if not _is_tailnet_ip(advertise) or not _tailscale_installed():
+        return None
+
+    def _bring_up():
+        if sys.platform == "darwin":
+            _run_soft(["open", "-g", "-a", "Tailscale"], timeout=20)
+        elif os.name == "nt":
+            for path in (r"C:\Program Files\Tailscale\Tailscale.exe",
+                         os.path.expandvars(r"%LOCALAPPDATA%\Tailscale\Tailscale.exe")):
+                if os.path.exists(path):
+                    try:
+                        subprocess.Popen([path], close_fds=True, creationflags=0x00000008)
+                    except Exception:
+                        pass
+                    return
+        else:
+            for cmd in (["systemctl", "start", "tailscaled"],
+                        ["sudo", "-n", "systemctl", "start", "tailscaled"]):
+                if _run_soft(cmd, timeout=60)[0] == 0:
+                    return
+
+    def loop():
+        while True:
+            time.sleep(60)
+            exe = _which("tailscale")
+            if not exe:
+                continue
+            try:
+                r = subprocess.run([exe, "ip", "-4"], capture_output=True,
+                                   text=True, timeout=10)
+                if (r.stdout or "").strip():
+                    continue
+            except Exception:
+                continue
+            _log("Tailscale 地址丢失，自动尝试重连 ...")
+            _bring_up()
+
+    t = threading.Thread(target=loop, name="tailscale-keeper", daemon=True)
+    t.start()
+    return t
 
 
 def _ensure_runtime(need_docker=True, need_tailscale=True):
@@ -521,19 +592,40 @@ def _ask_count(default, total_machines=True):
 
 
 def _join_commands(advertise):
-    """返回 (Windows 命令, macOS/Linux 命令)。两条都指向 /i，短且可直接转发。
+    """返回 (PowerShell 多行块, CMD 一行, macOS/Linux 一行)。
 
-    两条都只在下载成功后才执行脚本：A 没起服务时，curl 会直接报连不上，
-    而不是继续去执行一个不存在的文件（那会抛看不懂的 CommandNotFoundException）。
+    Windows 部分刻意做成「自带自愈」的多行块：
+      - 不再用 `powershell -c "..."` 包裹。在 PowerShell 窗口里执行它时，外层会
+        先把 $LASTEXITCODE / $env:TEMP 展开成空串，引号边界崩塌，后半句会被当成
+        独立命令执行（CommandNotFoundException）。
+      - 连不上 A 时自动启动本机 Tailscale 并轮询重试，用户不必先排查网络。
+      - 全部 ASCII，避免中文在 GBK 控制台下的编码问题。
     """
+    ps = "\n".join([
+        f"$h='{advertise}'; $p={SEED_PORT}; $ok=$false",
+        "try { $c=New-Object Net.Sockets.TcpClient; $ok=$c.ConnectAsync($h,$p).Wait(3000); $c.Close() } catch {}",
+        "if (-not $ok) {",
+        '  Write-Host "[KB] A not reachable, starting Tailscale ..." -ForegroundColor Yellow',
+        '  $exe="$env:ProgramFiles\\Tailscale\\tailscale-ipn.exe"',
+        "  if (Test-Path $exe) { Start-Process $exe -ErrorAction SilentlyContinue }",
+        "  for ($i=0; $i -lt 8 -and -not $ok; $i++) { Start-Sleep 2;",
+        "    try { $c=New-Object Net.Sockets.TcpClient; $ok=$c.ConnectAsync($h,$p).Wait(2000); $c.Close() } catch {} }",
+        "}",
+        'if ($ok) { curl.exe --noproxy * -fsSL --connect-timeout 10 "http://$h`:$p/i.ps1" -o "$env:TEMP\\kb-join.ps1"',
+        '  if ($LASTEXITCODE -eq 0) { powershell -nop -ep bypass -File "$env:TEMP\\kb-join.ps1" }',
+        "  else { Write-Host '[KB] download failed - run the same command again' -ForegroundColor Yellow } }",
+        'else { Write-Host "[KB] still cannot reach A ($h`:$p)" -ForegroundColor Red',
+        "  Write-Host '  1) Tailscale installed + Connected on this PC (tray icon; sign in if asked)'",
+        "  Write-Host '  2) if a VPN/proxy TUN is on, add 100.64.0.0/10 to its direct list'",
+        "  Write-Host '  3) on A: run the cluster command, then cluster status' }",
+    ])
     base = f"http://{advertise}:{SEED_PORT}"
-    win = (f'powershell -nop -ep bypass -c "curl.exe --noproxy * -fsSL {base}/i.ps1 '
-           f'-o $env:TEMP\\i.ps1;$e=$LASTEXITCODE;'
-           f'if($e -eq 0){{& $env:TEMP\\i.ps1}}'
-           f'else{{echo \'[KB] cannot reach A:{SEED_PORT} - start the seed service on A '
-           f'first ({CMD}), then retry\'}}"')
-    sh = f"curl --noproxy '*' -fsSL {base}/i -o /tmp/kb-join.sh && sh /tmp/kb-join.sh"
-    return win, sh
+    cmd = (f'curl.exe --noproxy * -fsSL --connect-timeout 5 {base}/i.ps1 '
+           f'-o "%TEMP%\\kb-join.ps1" && '
+           f'powershell -nop -ep bypass -File "%TEMP%\\kb-join.ps1"')
+    sh = (f"curl --noproxy '*' -fsSL --connect-timeout 5 {base}/i "
+          f"-o /tmp/kb-join.sh && sh /tmp/kb-join.sh")
+    return ps, cmd, sh
 
 
 def _mysql_exec(sql_text):
@@ -1168,7 +1260,7 @@ def _make_handler(ctx):
 
 def _print_invite(advertise, total, online=None):
     """打印「发给其他机器的那一条命令」。所有机器共用同一条，节点名自动分配。"""
-    win, sh = _join_commands(advertise)
+    ps, cmd, sh = _join_commands(advertise)
     others = max(total - 1, 0)
     print("", flush=True)
     if others == 0:
@@ -1178,11 +1270,14 @@ def _print_invite(advertise, total, online=None):
         return
     head = f"========== 另外 {others} 台，每台执行一次（命令完全相同）=========="
     print(head, flush=True)
-    print(f"Windows PowerShell:\n  {win}", flush=True)
+    ps_block = "\n".join("  " + ln for ln in ps.splitlines())
+    print(f"Windows PowerShell（蓝色窗口，整段复制粘贴，连不上会自动拉起 Tailscale）:\n{ps_block}", flush=True)
+    print(f"Windows CMD（黑色窗口，一行）:\n  {cmd}", flush=True)
     print(f"macOS / Linux:\n  {sh}", flush=True)
     print("", flush=True)
     if online is not None:
         print(f"当前在线 {online} / 预期 {total} 台（含 A）", flush=True)
+    print("对方整段粘贴即可；连不上时命令会自己拉起 Tailscale 并重试。", flush=True)
     print("节点名由 A 按到达顺序自动分配（B、C、D…），对方不用填 IP、口令或名字。", flush=True)
     print(f"查看进度：{CMD} status", flush=True)
     print("=" * 60, flush=True)
@@ -1354,6 +1449,7 @@ def cmd_seed(args):
         print("提示：/env 会下发数据库口令，仅供 Tailnet 内部使用；"
               "如需更严格请用 --no-share-password 重启 seed。", flush=True)
     _ensure_local_worker(ctx)
+    _start_tailscale_keeper(advertise)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1798,7 +1894,7 @@ def cmd_status(args):
     try:
         raw = json.loads(_http_get(base + "/nodes").decode("utf-8"))
     except Exception:
-        raise RuntimeError(f"连不上种子服务 {base}：先在 A 上 {CMD} up（并确认 Tailscale 已连接）")
+        raise RuntimeError(f"连不上种子服务 {base}：先在 A 上运行 {CMD}（并确认 Tailscale 已连接）")
     # 兼容旧格式（直接返回节点字典）
     nodes = raw.get("nodes", raw) if isinstance(raw, dict) else {}
     expect = raw.get("expect", 0) if isinstance(raw, dict) else 0
@@ -1816,6 +1912,19 @@ def cmd_status(args):
     if expect and online + 1 < expect:
         _log(f"还差 {expect - online - 1} 台：把 {CMD} invite 给出的命令发给它执行即可")
 
+    # Tailnet 上还没加入集群的设备：分清「Tailscale 没连」和「没执行加入命令」
+    joined_ips = {str(info.get("ip") or "") for info in nodes.values()}
+    peers = [p for p in _tailnet_peers() if p[0] != seed and p[0] not in joined_ips]
+    if peers:
+        _log("")
+        _log("Tailnet 上的其他设备（尚未加入集群）：")
+        for ip, host, os_name, state in peers:
+            offline = state.startswith("offline")
+            _log(f"  {host:<22} {ip:<16} {os_name:<8} {'离线（Tailscale 没连上）' if offline else '在线，等它执行加入命令'}")
+        if any(p[3].startswith("offline") for p in peers):
+            _log("  标「离线」的机器：先在它上面打开 Tailscale 并确认显示 Connected，")
+            _log("  Tailscale 通了之后再执行加入命令，否则会 curl 超时。")
+
 
 def cmd_invite(args):
     """随时重新打印「发给其他机器的那一条命令」。"""
@@ -1831,10 +1940,18 @@ def cmd_invite(args):
     online = _online_count(advertise)
     if online is None:
         _log(f"种子服务 http://{advertise}:{SEED_PORT} 当前不可达。"
-             f"命令先给你，但对方执行前得让 A 上的服务跑起来：{CMD} up")
+             f"命令先给你，但对方执行前得让 A 上的服务跑起来：{CMD}")
     if online is not None and online > total:
         total = online
     _print_invite(advertise, total, online)
+    # 有预期机器没到、且它 Tailscale 是离线的，直接把话说明白
+    if online is not None and online < total:
+        offline = [p for p in _tailnet_peers()
+                   if p[0] != advertise and p[3].startswith("offline")]
+        if offline:
+            names = "、".join(p[1] for p in offline)
+            _log(f"注意：{names} 的 Tailscale 当前离线。先在它上面打开 Tailscale"
+                 f"（托盘图标显示 Connected），再粘贴上面的命令。")
 
 
 def cmd_middleware(args):
