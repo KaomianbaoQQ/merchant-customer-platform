@@ -8,6 +8,7 @@
 仅使用标准库 + PyMySQL。
 """
 import hashlib
+import hmac
 import re
 import secrets
 
@@ -51,9 +52,33 @@ CREATE TABLE IF NOT EXISTS `merchant` (
 """
 
 
-def _hash_password(password):
+_SALT = "testmall$"
+# 2026-11-19 品牌改名时盐值从 kaomianbao$ 换成了 testmall$。
+# 之前注册的账号（MySQL 里的顾客 / 商家、售后/admin.json 的管理员）哈希仍是旧盐，
+# 必须继续认，否则会集体提示「密码错误」。
+_LEGACY_SALTS = ("kaomianbao$",)
+
+
+def _hash_password(password, salt=_SALT):
     # 演示用途：加盐 SHA-256；生产建议换成 bcrypt / argon2
-    return hashlib.sha256(("testmall$" + str(password)).encode("utf-8")).hexdigest()
+    return hashlib.sha256((salt + str(password)).encode("utf-8")).hexdigest()
+
+
+def password_matches(password, stored):
+    """校验明文密码与已存哈希是否匹配，兼容历史盐值。
+
+    返回 (是否匹配, 是否需要升级)。需要升级表示这条哈希是旧盐算的：
+    哈希不可逆，只能等用户这次登录成功后用新盐重算并写回。
+    """
+    stored = str(stored or "")
+    if not stored or not password:
+        return False, False
+    if hmac.compare_digest(stored, _hash_password(password)):
+        return True, False
+    for salt in _LEGACY_SALTS:
+        if hmac.compare_digest(stored, _hash_password(password, salt)):
+            return True, True
+    return False, False
 
 
 REVIEW_COLUMNS = (
@@ -196,7 +221,8 @@ def verify_merchant(username, password):
             row = cur.fetchone()
             if not row:
                 return False, None, "用户名不存在"
-            if row["password"] != _hash_password(password):
+            matched, needs_upgrade = password_matches(password, row["password"])
+            if not matched:
                 return False, None, "密码错误"
             # 平台客服确认之前，账号即使密码正确也不能登录
             status = row.get("status") or "approved"
@@ -211,7 +237,12 @@ def verify_merchant(username, password):
             if merchant_state(str(row["id"]))["disabled"]:
                 return False, None, "该商户账号已被平台停用，如有疑问请联系平台"
             token = secrets.token_hex(16)
-            cur.execute("UPDATE `merchant` SET token=%s WHERE id=%s", (token, row["id"]))
+            if needs_upgrade:
+                # 顺手把旧盐哈希换成新盐，下次就不用再走兼容分支
+                cur.execute("UPDATE `merchant` SET token=%s, password=%s WHERE id=%s",
+                            (token, _hash_password(password), row["id"]))
+            else:
+                cur.execute("UPDATE `merchant` SET token=%s WHERE id=%s", (token, row["id"]))
         conn.commit()
         info = _row_to_info(row)
         info["token"] = token

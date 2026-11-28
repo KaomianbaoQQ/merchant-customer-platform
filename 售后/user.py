@@ -102,8 +102,9 @@ def verify_user(user_id, user_name, password=None):
         )
 
     if password:
-        from 公共.accounts import _hash_password
-        if user.get("password") != _hash_password(password):
+        from 公共.accounts import password_matches
+        matched, _ = password_matches(password, user.get("password"))
+        if not matched:
             return False, user, "密码错误"
     return True, user, "校验通过"
 
@@ -133,11 +134,25 @@ def verify_user_by_name(user_name, password):
     if not users:
         return False, None, f"姓名「{name}」不存在，请先注册"
 
-    from 公共.accounts import _hash_password
-    hashed = _hash_password(password)
+    from 公共.accounts import _hash_password, password_matches
     for u in users:
-        if u.get("password") == hashed:
-            return True, u, "校验通过"
+        matched, needs_upgrade = password_matches(password, u.get("password"))
+        if not matched:
+            continue
+        if needs_upgrade:
+            # 旧盐哈希换成新盐；失败也不影响本次登录
+            try:
+                conn = get_conn()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE `user` SET password=%s WHERE id=%s",
+                                    (_hash_password(password), u["id"]))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+        return True, u, "校验通过"
     return False, users[0], "密码错误"
 
 def _norm_addr(text):
@@ -216,7 +231,7 @@ def change_password(user_id=None, user_name=None, new_password=None, password2=N
     user_id 缺省时可仅传 user_name，由姓名反查账号。
     返回 (是否成功, 提示信息)。
     """
-    from 公共.accounts import _hash_password, validate_password
+    from 公共.accounts import _hash_password, password_matches, validate_password
 
     ok, msg = validate_password(new_password, password2)
     if not ok:
@@ -246,14 +261,16 @@ def change_password(user_id=None, user_name=None, new_password=None, password2=N
         return False, "姓名与账号不匹配"
 
     if old_password:
-        if row.get("password") != _hash_password(old_password):
+        matched, _ = password_matches(old_password, row.get("password"))
+        if not matched:
             return False, "原密码不正确"
     else:
         ok, msg = verify_profile(uid, sex=sex, address=address)
         if not ok:
             return False, msg
 
-    if row.get("password") == _hash_password(new_password):
+    same, _ = password_matches(new_password, row.get("password"))
+    if same:
         return False, "新密码不能与原密码相同"
 
     conn = get_conn()
@@ -276,7 +293,7 @@ def reset_password_by_name(user_name, new_password, password2=None, sex=None, ad
     只能提供姓名，由姓名反查账号再做资料核对。
     返回 (是否成功, 提示信息)。
     """
-    from 公共.accounts import _hash_password, validate_password
+    from 公共.accounts import _hash_password, password_matches, validate_password
 
     name = str(user_name or "").strip()
     if len(name) < 2:
@@ -300,7 +317,8 @@ def reset_password_by_name(user_name, new_password, password2=None, sex=None, ad
             row = cur.fetchone()
             if not row:
                 return False, "账号不存在"
-            if row.get("password") == _hash_password(new_password):
+            same, _ = password_matches(new_password, row.get("password"))
+            if same:
                 return False, "新密码不能与原密码相同"
             cur.execute("UPDATE `user` SET password=%s WHERE id=%s",
                         (_hash_password(new_password), uid))
