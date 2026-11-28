@@ -536,7 +536,7 @@ GET  /api/v2/orders/async/{id} # 查询 queued / processing / done / failed
 
 **POC 边界**：库存以 Redis 为准（MySQL `cs.sku_stock` 只做初始种子），下单成功后 Worker 调 `create_checkout_orders(..., reservation_id="poc:"+request_id)` 跳过 MySQL 行锁预占。它验证的是削峰与并行落库能力，**不是**淘宝级一致性方案。生产化还需要：MySQL 分库分表、Outbox 事务消息、幂等表持久化、消费者重放与监控告警、网关级限流、异地多活。
 
-**任意机器一条命令加入计算集群**：A 上只运行 `./集群`（macOS/Linux 只有 `python3`，没有 `python`；Windows 用 `python 集群.py`）。这一条命令会先把没开的依赖自己打开——Docker Desktop / OrbStack、MySQL、Tailscale，起不来才打印要手工执行的那一条；然后问「一共部署几台电脑」，自动取 Tailscale 地址、构建/重建 Worker 镜像、创建 MySQL 账号、**后台常驻** 8899 种子服务，并给 A 自己也起一个 Worker（A 不再只当报名处）。最后打印其他机器要执行的**那一条命令**，B/C/D 不用装 Python、不用先接收文件，粘进去就行：
+**任意机器一条命令加入计算集群**：A 上只运行 `./集群`（第一次可先 `./集群 install` 装进 PATH，之后在任意目录直接敲 `集群`；macOS/Linux 只有 `python3`，没有 `python`；Windows 用 `python 集群.py`）。这一条命令会先把没开的依赖自己打开——Docker Desktop / OrbStack、MySQL、Tailscale，起不来才打印要手工执行的那一条；然后问「一共部署几台电脑」，自动取 Tailscale 地址、构建/重建 Worker 镜像、创建 MySQL 账号、**后台常驻** 8899 种子服务，并给 A 自己也起一个 Worker（A 不再只当报名处）。最后打印其他机器要执行的**那一条命令**，B/C/D 不用装 Python、不用先接收文件，粘进去就行：
 
 ```powershell
 # Windows（A 会直接打印这一行；下载失败会直接提示连不上 A，不会去执行不存在的文件）

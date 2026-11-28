@@ -1,10 +1,23 @@
 #!/bin/sh
 # 集群入口：等价于 python3 集群.py，自动挑本机可用的解释器。
-#   ./集群                （推荐，最短）
+#   ./集群                （在项目目录里，最短）
+#   集群                  （装到 PATH 后，任意目录可用：./集群 install）
 #   sh 集群               （外置盘丢了执行位时用这个）
 #   python3 集群.py       （等价写法）
 set -e
-cd "$(dirname "$0")" || exit 1
+
+# 通过软链接调用时（如 ~/.local/bin/集群），$0 在别的目录，
+# 必须先解析出真实路径再 cd，否则找不到 集群.py。
+SELF="$0"
+while [ -L "$SELF" ]; do
+    target=$(readlink "$SELF")
+    case "$target" in
+        /*) SELF="$target" ;;
+        *)  SELF="$(cd "$(dirname "$SELF")" && pwd)/$target" ;;
+    esac
+done
+cd "$(dirname "$SELF")" || exit 1
+
 for p in python3 python py; do
     if command -v "$p" >/dev/null 2>&1; then
         exec "$p" 集群.py "$@"

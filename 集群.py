@@ -6,6 +6,7 @@ A（种子节点，一条命令）:
                              # A 自己也跑 Worker，不是只当报名处
     ./集群 seed              # 前台运行，Ctrl+C 停（调试时看实时日志用）
     ./集群 down              # 停止种子服务与本机 Worker
+    ./集群 install           # 装到 PATH，之后任意目录直接敲 集群
     python 集群.py           # Windows
 
     # 会问一句「一共部署几台电脑（含本机 A）」，然后自动完成：
@@ -73,8 +74,26 @@ ROOT = Path(__file__).resolve().parent
 PY = os.path.basename(sys.executable or "") or "python3"
 if PY.lower().endswith(".exe"):
     PY = PY[:-4]
-# 端上提示用的最短可用命令：Windows 没有 ./集群，只能走解释器
-CMD = "python 集群.py" if sys.platform.startswith("win") else "./集群"
+# 端上提示用的最短可用命令：
+#   Windows 没有 ./集群，只能走解释器；mac/Linux 若已 install 到 PATH，就用 集群
+def _detect_cmd():
+    if sys.platform.startswith("win"):
+        return "python 集群.py"
+    dirs = []
+    if os.environ.get("KB_BIN_DIR"):
+        dirs.append(Path(os.environ["KB_BIN_DIR"]).expanduser())
+    dirs.append(Path.home() / ".local" / "bin")
+    for d in dirs:
+        link = d / "集群"
+        try:
+            if link.exists() and os.path.realpath(link) == os.path.realpath(ROOT / "集群"):
+                return "集群"
+        except Exception:
+            pass
+    return "./集群"
+
+
+CMD = _detect_cmd()
 STATE_FILE = ROOT / "集群状态.json"
 IMAGE_TAR = ROOT / "B节点计算交付包" / "Worker镜像.tar"
 SEED_PORT = int(os.environ.get("KB_CLUSTER_PORT", "8899"))
@@ -1457,6 +1476,54 @@ def cmd_down(args):
 
 
 # --------------------------------------------------------------------------
+# install：把 集群 装进 PATH，之后任意目录直接敲 集群（Homebrew 式）
+# --------------------------------------------------------------------------
+
+def cmd_install(args):
+    if os.name == "nt":
+        raise RuntimeError("Windows 没有 ./集群 启动器；在项目目录用 python 集群.py 即可")
+    source = ROOT / "集群"
+    if not source.exists():
+        raise RuntimeError(f"找不到启动器 {source}")
+
+    candidates = []
+    if args.dir:
+        candidates.append(Path(args.dir).expanduser())
+    if os.environ.get("KB_BIN_DIR"):
+        candidates.append(Path(os.environ["KB_BIN_DIR"]).expanduser())
+    candidates += [Path.home() / ".local" / "bin", Path("/usr/local/bin")]
+
+    target_dir = None
+    for d in candidates:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            continue
+        if os.access(d, os.W_OK):
+            target_dir = d
+            break
+    if not target_dir:
+        raise RuntimeError("没有可写的 PATH 目录；可用 --dir 指定，"
+                           f"例如 {CMD} install --dir ~/bin")
+
+    link = target_dir / "集群"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    os.symlink(str(source), str(link))
+    os.chmod(source, 0o755)
+    _log(f"已安装：{link} -> {source}")
+
+    path_dirs = os.environ.get("PATH", "").split(os.pathsep)
+    if str(target_dir) not in path_dirs:
+        _log(f"注意：{target_dir} 不在当前 PATH，请加一行到 ~/.zshrc：")
+        _log(f'  export PATH="{target_dir}:$PATH"')
+        _log("加完执行 source ~/.zshrc（新开窗口也会自动生效）")
+    else:
+        _log("之后任意目录直接运行：集群（也支持 集群 status / 集群 down）")
+        _log("当前窗口若提示 command not found，执行 hash -r 或新开一个窗口。")
+
+
+# --------------------------------------------------------------------------
 # join：任意机器加入（有 Python 时可用；无 Python 用 /join.ps1 或 /join.sh）
 # --------------------------------------------------------------------------
 
@@ -1845,6 +1912,10 @@ def main():
     sp = sub.add_parser("down", help="停止种子服务与本机 Worker")
     sp.set_defaults(func=cmd_down)
 
+    sp = sub.add_parser("install", help="装到 PATH，之后任意目录直接运行 集群")
+    sp.add_argument("--dir", default="", help="安装目录（默认 ~/.local/bin）")
+    sp.set_defaults(func=cmd_install)
+
     sp = sub.add_parser("join", help="加入集群（本机有 Python 时使用）")
     sp.add_argument("--seed", required=True, help="种子节点 IP")
     sp.add_argument("--name", default="", help="本节点名称，如 B / C / D（默认取主机名）")
@@ -1870,7 +1941,8 @@ def main():
     sp.set_defaults(func=cmd_stop)
 
     argv = sys.argv[1:]
-    known = {"seed", "invite", "up", "down", "join", "doctor", "status", "middleware", "stop"}
+    known = {"seed", "invite", "up", "down", "install", "join", "doctor", "status",
+             "middleware", "stop"}
     if not argv:
         # 直接运行 = 后台常驻部署（Homebrew 式：一条命令，不用记 up）
         argv = ["up"]
