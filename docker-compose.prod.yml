@@ -69,6 +69,35 @@ services:
 
   # 每天定时备份：调度放在容器里，因为 macOS 的 cron 默认没有外置盘权限，
   # 而 Docker 守护进程有（bind mount 由它读取）。产物与 工具/备份.sh 完全一致。
+  # 分布式订单消费者（异步链路：Redis Stream → MySQL）。
+  # 必须和 mysql 在同一网络里用服务名连接：之前手工 docker run 时它连的是
+  # 宿主机 Tailscale IP，既慢（每条 8ms+ 的 RTT × 多次往返）又写进了另一套库。
+  # 镜像由 分布式/ 或 集群.py 构建；没构建过时用 --profile dist 单独启动，不影响主栈。
+  order-worker:
+    image: kb-order-worker:latest
+    profiles: ["dist"]
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      KB_DB_HOST: mysql
+      KB_DB_PORT: "3306"
+      KB_DB_USER: ${KB_WORKER_DB_USER:-poc_worker}
+      KB_DB_PASSWORD: ${KB_WORKER_DB_PASSWORD}
+      KB_DB_NAME: ${MYSQL_DATABASE:-cs}
+      KB_DIST_BACKEND: redis
+      KB_DIST_TOPIC: ${KB_DIST_TOPIC:-poc.orders}
+      KB_DIST_NODE_NAME: A
+      KB_DIST_REDIS_URL: redis://:${KB_CLUSTER_REDIS_PASSWORD}@host.docker.internal:6379/0
+      KB_DIST_CONSUMER_GROUP: ${KB_DIST_CONSUMER_GROUP:-poc-order-workers}
+      KB_DIST_WORKERS: ${KB_DIST_WORKERS:-4}
+      TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: "1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [internal, default]
+
   backup:
     image: mysql:8.0
     restart: unless-stopped
@@ -149,6 +178,9 @@ services:
     volumes:
       # 商品 / 资金 / 图片 / 知识库映射都落在这里，重建容器不丢
       - ./商户界面:/data
+      # 配置只读挂载：压测高频入口需要 distributed.bypass_access_control=true，
+      # 容器里没有这份文件时会回退到默认限流，导致 100 并发大量 429
+      - ./config.json:/app/config.json:ro
       # 历史商品图片只读挂载，供老图片兜底
       - ./商品咨询:/app/商品咨询:ro
       # 平台管理员账号只存在宿主机，不进镜像（缺失时后台会提示「账号不存在」）

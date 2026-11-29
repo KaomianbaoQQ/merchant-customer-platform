@@ -22,6 +22,7 @@ WORKDIR /app
 COPY 分布式/Dockerfile.worker /app/分布式/Dockerfile.worker
 COPY 分布式/__init__.py /app/分布式/__init__.py
 COPY 分布式/配置.py /app/分布式/配置.py
+COPY 分布式/目录.py /app/分布式/目录.py
 COPY 分布式/库存.py /app/分布式/库存.py
 COPY 分布式/状态.py /app/分布式/状态.py
 COPY 分布式/消息.py /app/分布式/消息.py

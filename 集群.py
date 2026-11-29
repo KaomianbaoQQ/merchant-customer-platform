@@ -784,7 +784,7 @@ def _join_commands(advertise, hosts=None, token=""):
         '  if ($LASTEXITCODE -eq 0) { powershell -nop -ep bypass -File "$env:TEMP\\kb-join.ps1" }',
         "  else { Write-Host '[KB] download failed - run this block again' -ForegroundColor Yellow }",
         "} else {",
-        '  Write-Host "[KB] cannot reach A on $($Hosts -join ', ') :" -ForegroundColor Red',
+        '  Write-Host "[KB] cannot reach A on $($Hosts -join \', \') :" -ForegroundColor Red',
         "  Write-Host '  1) same Wi-Fi as A? check both are on the same router/network'",
         "  Write-Host '  2) remote? Tailscale must be Connected on this PC (Logged out = sign in)'",
         "  Write-Host '  3) VPN/proxy TUN on? add 100.64.0.0/10 and the LAN subnet to its direct list'",
@@ -1536,10 +1536,18 @@ class SeedContext:
         self.image_id = _image_id() or ""
 
     def resolved_host(self, host=""):
-        """把请求来源的 Host 头折算成节点该用的 A 地址。"""
+        """节点该用的 A 地址。
+
+        始终返回 --advertise 指定的地址（通常是 Tailscale IP），不用请求来源的
+        Host 头。原因：节点可能经局域网 IP 访问种子，但数据面（MySQL/Redis）走
+        的是 Tailnet；若按 Host 头下发局域网地址，节点连 3306/6379 会超时。
+        只有 advertise 未配置时才退回 Host 头。
+        """
+        if self.mysql_host:
+            return self.mysql_host
         host = (host or "").strip().strip("[]")
         if not host or host in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
-            return self.mysql_host
+            return host or "127.0.0.1"
         return host
 
     def config(self, host=""):

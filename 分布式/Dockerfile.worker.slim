@@ -1,0 +1,57 @@
+# 订单计算 Worker 镜像（B 节点使用）
+# 构建：docker build -f 分布式/Dockerfile.worker -t kb-order-worker:latest .
+# 运行：docker run -d --name kb-order-worker --network host \
+#   -e KB_DB_HOST=100.120.133.27 -e KB_DB_USER=<用户> -e KB_DB_PASSWORD=<口令> \
+#   -e KB_DIST_REDIS_URL=redis://127.0.0.1:6379/0 \
+#   -e KB_DIST_KAFKA_BROKERS=127.0.0.1:9092 \
+#   -e KB_DIST_NODE_NAME=B -e KB_DIST_WORKERS=4 \
+#   kb-order-worker:latest
+# 国内环境建议使用可达的镜像源；若官方源可用可改回 python:3.11-slim
+ARG PYTHON_BASE=docker.m.daocloud.io/library/python:3.11-slim
+FROM ${PYTHON_BASE}
+
+# 镜像内容版本：集群.py 用它判断要不要重建（缺 store.py 的旧镜像会下单失败）
+LABEL kb.worker.schema="3"
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=Asia/Shanghai
+
+WORKDIR /app
+
+COPY 分布式/Dockerfile.worker /app/分布式/Dockerfile.worker
+COPY 分布式/__init__.py /app/分布式/__init__.py
+COPY 分布式/配置.py /app/分布式/配置.py
+COPY 分布式/库存.py /app/分布式/库存.py
+COPY 分布式/状态.py /app/分布式/状态.py
+COPY 分布式/消息.py /app/分布式/消息.py
+COPY 分布式/Worker.py /app/分布式/Worker.py
+
+COPY 公共/__init__.py /app/公共/__init__.py
+COPY 公共/app_config.py /app/公共/app_config.py
+COPY 公共/db_config.py /app/公共/db_config.py
+COPY 公共/inventory.py /app/公共/inventory.py
+# 下单要按商品目录校验名称/价格：这三件缺一个就会报「商品服务不可用」
+COPY 公共/store.py /app/公共/store.py
+COPY 公共/platform_state.py /app/公共/platform_state.py
+COPY 公共/chat_store.py /app/公共/chat_store.py
+COPY 商户界面/products.json /app/商户界面/products.json
+COPY 商户界面/platform_state.json /app/商户界面/platform_state.json
+
+COPY 售后/__init__.py /app/售后/__init__.py
+COPY 售后/order.py /app/售后/order.py
+
+COPY 物流/__init__.py /app/物流/__init__.py
+COPY 物流/repository.py /app/物流/repository.py
+COPY 物流/status.py /app/物流/status.py
+COPY 物流/waybill.py /app/物流/waybill.py
+
+COPY config.example.json /app/config.example.json
+
+RUN pip install --no-cache-dir PyMySQL>=1.1 'redis>=5.0,<6' 'pymongo>=4.6' \
+ && pip uninstall -y pip setuptools wheel >/dev/null 2>&1 || true
+
+COPY 分布式/entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+
+ENTRYPOINT ["/app/entrypoint.sh"]
