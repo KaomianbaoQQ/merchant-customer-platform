@@ -969,7 +969,7 @@ def _ensure_remote_redis(url):
     _log(f"外部 Redis 可用：{host}:{port}")
 
 
-WORKER_SCHEMA = "3"   # 与 分布式/Dockerfile.worker 的 LABEL kb.worker.schema 对应
+WORKER_SCHEMA = "4"   # 与 分布式/Dockerfile.worker 的 LABEL kb.worker.schema 对应
 
 
 def _image_schema():
