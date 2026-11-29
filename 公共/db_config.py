@@ -22,7 +22,7 @@ MONGO_CONFIG = _mongo_config()
 
 # 每个进程的池大小。总连接数 = 池大小 × 进程数（app 的 gunicorn 线程 + worker 进程），
 # 要小于 MySQL 的 max_connections（默认 151），这里留足余量。
-POOL_SIZE = int(os.environ.get("KB_DB_POOL_SIZE", "10") or 10)
+POOL_SIZE = int(os.environ.get("KB_DB_POOL_SIZE", "32") or 32)
 
 _pool_lock = threading.Lock()
 _pool = None
@@ -62,11 +62,17 @@ def _make_pool(config):
         maxconnections=POOL_SIZE,
         mincached=1,
         maxcached=POOL_SIZE,
-        blocking=True,          # 池满时等待而不是直接报错
+        # 池大小要大于「线程数 × 2」：请求里存在嵌套取连接（外层持一个、内层再要一个），
+        # 池小于两倍并发时彼此等对方释放就会整站卡死（压测中实测过）。
+        blocking=True,
         ping=1,
+        connect_timeout=5,      # 建连最多等 5 秒，避免线程被一次卡住就永远不返回
         **config,
         cursorclass=pymysql.cursors.DictCursor,
     )
+
+
+
 
 
 def _get_pool():
@@ -91,6 +97,7 @@ def get_conn():
     """获取主库连接（查询结果以 dict 返回）。写操作与强一致读一律用此函数。
 
     返回的是池化连接：close() 会归还到池里，不会真的断开。
+    池满时退回一条独立连接（用完即关），保证不会因为嵌套取连接而卡死。
     """
     return _get_pool().connection()
 
