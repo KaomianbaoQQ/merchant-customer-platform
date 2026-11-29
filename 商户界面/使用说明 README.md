@@ -100,10 +100,12 @@
 ```
 商户界面/                    # 数据目录（页面已移至 前端/商户界面.html）
 ├── 后端服务 server.py       # 启动器：兼容原命令，实际启动主后端（Flask）
-├── products.json            # 商品数据（共享，客户后端读取同一份）
 ├── chat.json                # 顾客会话（自动生成）
 └── images/                  # 商家上传的商品图片（自动生成）
 ```
+
+商品与平台管控状态（停用 / 禁言 / 下架 / 罚款 / 余额）已迁到 MySQL，
+不再写 `products.json` 与 `platform_state.json`。
 
 ## 接口一览（前缀 /api/merchant，除注册/登录外均需 token）
 

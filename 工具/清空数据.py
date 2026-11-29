@@ -2,11 +2,10 @@
 
 清空范围：
     MySQL cs   user / merchant / order / return_order / logistics / review /
-               address_book / chat_log / operate_log
+               address_book / chat_log / operate_log /
+               product / platform_* / merchant_wallet / merchant_ledger
     MongoDB    presale_threads / after_sales_messages / user_behaviors
-    文件       商户界面/products.json          商品
-               商户界面/chat.json              旧聊天文件（已迁 Mongo）
-               商户界面/platform_state.json    商家停用 / 禁言 / 商品下架 / 罚款
+    文件       商户界面/chat.json              旧聊天文件（已迁 Mongo）
                商户界面/knowledge_map.json     商品 → Dify 知识库文档映射
                商品咨询/*.md                    商品资料（每个商品一份）
                商户界面/images/*                商家上传的商品图片
@@ -26,11 +25,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from 公共.db_config import get_conn, MONGO_CONFIG
-from 公共.platform_state import DEFAULT as PLATFORM_STATE_DEFAULT, STATE_FILE
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MERCHANT_DIR = os.path.join(ROOT_DIR, "商户界面")
-PRODUCTS_FILE = os.path.join(MERCHANT_DIR, "products.json")
 CHAT_FILE = os.path.join(MERCHANT_DIR, "chat.json")
 KNOWLEDGE_MAP_FILE = os.path.join(MERCHANT_DIR, "knowledge_map.json")
 IMAGE_DIR = os.path.join(MERCHANT_DIR, "images")
@@ -43,6 +40,8 @@ MYSQL_TABLES = [
     "cart", "return_order", "refund_ledger", "logistics",
     "order", "address_book", "review", "chat_log", "operate_log",
     "email_code", "user", "merchant",
+    "product", "platform_merchant_state", "platform_product_state",
+    "platform_fine", "merchant_wallet", "merchant_ledger",
 ]
 MONGO_COLLECTIONS = ["presale_threads", "after_sales_messages", "user_behaviors"]
 
@@ -69,8 +68,8 @@ def _mongo_preview():
 
 def _file_preview():
     items = []
-    for path, label in ((PRODUCTS_FILE, "商品"), (CHAT_FILE, "旧聊天文件"),
-                        (KNOWLEDGE_MAP_FILE, "知识库映射"), (STATE_FILE, "平台管控状态")):
+    for path, label in ((CHAT_FILE, "旧聊天文件"),
+                        (KNOWLEDGE_MAP_FILE, "知识库映射")):
         if os.path.isfile(path):
             items.append((path, label, "有数据"))
     if os.path.isdir(PRODUCT_DOC_DIR):
@@ -115,10 +114,8 @@ def clear_mongo():
         db[c].delete_many({})
 
 def clear_files():
-    _write_json(PRODUCTS_FILE, [])
     _write_json(CHAT_FILE, [])
     _write_json(KNOWLEDGE_MAP_FILE, {})
-    _write_json(STATE_FILE, PLATFORM_STATE_DEFAULT)
 
     if os.path.isdir(PRODUCT_DOC_DIR):
         for path in glob.glob(os.path.join(PRODUCT_DOC_DIR, "*.md")):
@@ -167,7 +164,7 @@ def main():
     except Exception as e:
         print(f"⚠️ MongoDB 清空失败（请确认容器 testmall-mongo 已启动）：{e}")
     clear_files()
-    print("✅ 商品 / 聊天文件 / 平台状态 / 知识库映射 / 商品资料 / 上传图片已清空")
+    print("✅ 商品 / 聊天文件 / 知识库映射 / 商品资料 / 上传图片已清空")
     print("完成。顾客与商户账号也一并清掉了，需要登录演示账号请执行：")
     print("  .venv/bin/python 工具/创建演示账号.py")
 

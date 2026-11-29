@@ -32,18 +32,6 @@ for f in __init__.py repository.py status.py waybill.py; do
 done
 cp "$SRC/config.example.json" "$BUILD/config.example.json"
 
-# 商品目录是下单校验要用到的只读快照；缺失时给空文件，别让 docker build 因 COPY 失败
-if [ -f "$SRC/商户界面/products.json" ]; then
-  cp "$SRC/商户界面/products.json" "$BUILD/商户界面/products.json"
-else
-  printf '[]\n' > "$BUILD/商户界面/products.json"
-fi
-if [ -f "$SRC/商户界面/platform_state.json" ]; then
-  cp "$SRC/商户界面/platform_state.json" "$BUILD/商户界面/platform_state.json"
-else
-  printf '{}\n' > "$BUILD/商户界面/platform_state.json"
-fi
-
 IMAGE="${KB_WORKER_IMAGE:-kb-order-worker:latest}"
 echo "[build] 上下文=$BUILD 镜像=$IMAGE"
 docker build -f "$BUILD/分布式/Dockerfile.worker" -t "$IMAGE" "$BUILD"

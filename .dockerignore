@@ -28,8 +28,7 @@ config.json
 *.log
 .pytest_cache
 
-# 商户数据与图片走挂载卷，不打进镜像
-# 注意：products.json / platform_state.json 是 Worker 下单校验依赖，必须打进镜像
+# 商户数据与图片走挂载卷，不打进镜像（商品与平台状态已迁 MySQL，无需 JSON 快照）
 商户界面/images
 商户界面/chat.json
 商户界面/knowledge_map.json

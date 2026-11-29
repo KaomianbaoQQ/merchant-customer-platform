@@ -1,7 +1,7 @@
 """商品接口（客户前端）：读取商家后台维护的商品数据。
 
 商家通过「商户界面/后端服务 server.py」上架任意商品，数据写入
-公共/store.py 管理的 products.json，本接口读取同一份数据，
+公共/store.py 管理的 MySQL `cs.product`，本接口读取同一份数据，
 因此商家改动后客户前端刷新即可看到最新商品。
 """
 from flask import Blueprint, jsonify, request

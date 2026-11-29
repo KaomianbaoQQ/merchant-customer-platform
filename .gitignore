@@ -61,7 +61,7 @@ B节点计算交付包/
 .集群备份/
 cs_dump.sql
 
-# 商户后台运行期数据（商品数据 products.json 请保留）
+# 商户后台运行期数据
 商户界面/chat.json
 商户界面/.store.lock
 商户界面/images/

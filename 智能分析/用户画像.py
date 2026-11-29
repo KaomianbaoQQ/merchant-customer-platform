@@ -26,7 +26,7 @@ _R_DAYS = [(7, 5), (14, 4), (30, 3), (60, 2)]      # 距今 <=N 天 → 分数
 _F_COUNT = [(1, 2), (3, 3), (5, 4)]                # 订单数 <=N → 分数（>=6 给 5）
 _M_AMOUNT = [(300, 2), (1000, 3), (3000, 4)]       # 消费额 <N → 分数（>=3000 给 5）
 
-# 数据读取（MySQL + products.json + Mongo 埋点）
+# 数据读取（MySQL 商品/订单 + Mongo 埋点）
 def _safe(sql, params=None):
     try:
         conn = get_conn()

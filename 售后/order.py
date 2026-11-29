@@ -54,8 +54,11 @@ CREATE TABLE IF NOT EXISTS `order` (
     PRIMARY KEY (`id`),
     KEY `idx_waybill` (`waybill`),
     KEY `idx_product` (`product_id`),
+    KEY `idx_product_stats` (`product_id`, `quantity`, `price`, `user_id`),
     KEY `idx_reservation` (`reservation_id`),
     KEY `idx_user_time` (`user_id`, `create_time`),
+    KEY `idx_merchant` (`merchant_id`),
+    KEY `idx_merchant_stats` (`merchant_id`, `quantity`, `price`, `user_id`),
     KEY `idx_order_status` (`order_status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='订单表';
 """
@@ -97,6 +100,14 @@ def _column_exists(cur, table_name, column_name):
         "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
         "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
         (table_name, column_name),
+    )
+    return cur.fetchone() is not None
+
+def _index_exists(cur, table_name, index_name):
+    cur.execute(
+        "SELECT INDEX_NAME FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND INDEX_NAME=%s",
+        (table_name, index_name),
     )
     return cur.fetchone() is not None
 
@@ -171,6 +182,18 @@ def ensure_tables(force=False):
                 cur.execute(
                     f"ALTER TABLE {TABLE} "
                     "ADD COLUMN `merchant_name` VARCHAR(128) DEFAULT NULL COMMENT '商品所属店铺名' AFTER `merchant_id`"
+                )
+            # 平台商家列表的销量/销售额聚合：覆盖索引避免 10 万级订单逐行回表
+            if not _index_exists(cur, "order", "idx_merchant_stats"):
+                cur.execute(
+                    f"ALTER TABLE {TABLE} ADD KEY `idx_merchant_stats` "
+                    "(`merchant_id`, `quantity`, `price`, `user_id`)"
+                )
+            # 商品销量聚合（商户商品列表 / 平台商品列表）同样用覆盖索引
+            if not _index_exists(cur, "order", "idx_product_stats"):
+                cur.execute(
+                    f"ALTER TABLE {TABLE} ADD KEY `idx_product_stats` "
+                    "(`product_id`, `quantity`, `price`, `user_id`)"
                 )
             # 收货人电话：下单时填写，商家发货可见
             if not _column_exists(cur, "order", "phone"):
@@ -971,14 +994,24 @@ def execute_ops(ops_list, user_name="", user_id="", user_role=""):
 
     return results
 
-def product_order_stats(products):
+_STATS_AGG_SQL = (
+    "SUM(COALESCE(NULLIF(`quantity`, 0), 1)) AS sales, "
+    "SUM(`price` * COALESCE(NULLIF(`quantity`, 0), 1)) AS amount, "
+    "COUNT(*) AS order_count, "
+    "COUNT(DISTINCT NULLIF(`user_id`, '')) AS buyer_count"
+)
+
+def product_order_stats(products, include_orders=True):
     """按商品汇总订单，供商户后台展示「浏览量 / 销量 / 销售额 / 买家」。
 
     参数 products: 商品 dict 列表（需含 id / name）。
+        include_orders=False 时只返回汇总（列表页用），把 SUM/COUNT 交给 MySQL，
+        不再把 9 万条订单搬进 Python（8 并发下这是列表接口卡 15 秒的主因）。
+        include_orders=True 时额外返回订单明细（单个商品详情页用），只查该商品的订单。
     返回 {product_id: {
         "sales": 销量件数, "sales_amount": 销售额, "order_count": 订单数,
         "buyer_count": 买家数, "orders": [订单明细...]
-    }} 
+    }}
     订单通过 product_id 归属；老订单没有 product_id 时按商品名兜底匹配。
     """
     ensure_logistics()
@@ -990,24 +1023,72 @@ def product_order_stats(products):
 
     stats = {
         pid: {"sales": 0, "sales_amount": 0.0, "order_count": 0,
-              "buyer_count": 0, "orders": [], "_buyers": set()}
+              "buyer_count": 0, "orders": []}
         for pid in id_set
     }
+    if not stats:
+        return stats
 
+    if not include_orders:
+        rows = []
+        legacy = []
+        conn = get_read_conn()
+        try:
+            with conn.cursor() as cur:
+                marks = ",".join(["%s"] * len(id_set))
+                cur.execute(
+                    f"SELECT `product_id`, {_STATS_AGG_SQL} FROM {TABLE} "
+                    f"WHERE `product_id` IN ({marks}) GROUP BY `product_id`",
+                    list(id_set),
+                )
+                rows = cur.fetchall() or []
+                if name_to_id:
+                    cur.execute(
+                        f"SELECT `goodsname`, {_STATS_AGG_SQL} FROM {TABLE} "
+                        "WHERE `product_id` IS NULL OR `product_id`='' GROUP BY `goodsname`"
+                    )
+                    legacy = cur.fetchall() or []
+        finally:
+            conn.close()
+        for r in rows:
+            item = stats.get(str(r["product_id"]))
+            if item is not None:
+                _merge_stat(item, r)
+        for r in legacy:
+            pid = name_to_id.get(base_goodsname(r.get("goodsname")))
+            if pid in stats:
+                _merge_stat(stats[pid], r)
+        return stats
+
+    select_cols = (
+        "o.id, o.goodsname, o.product_id, o.quantity, o.price, o.name, o.user_id, "
+        "o.address, o.waybill, o.create_time, "
+        "l.shipped_at, l.estimated_arrival, l.carrier"
+    )
     conn = get_read_conn()
     try:
         with conn.cursor() as cur:
+            rows = []
+            marks = ",".join(["%s"] * len(id_set))
             cur.execute(
-                "SELECT o.id, o.goodsname, o.product_id, o.quantity, o.price, o.name, o.user_id, "
-                "o.address, o.waybill, o.create_time, "
-                "l.shipped_at, l.estimated_arrival, l.carrier "
-                f"FROM {TABLE} o LEFT JOIN `logistics` l ON o.waybill = l.waybill "
-                "ORDER BY o.create_time DESC"
+                f"SELECT {select_cols} FROM {TABLE} o "
+                "LEFT JOIN `logistics` l ON o.waybill = l.waybill "
+                f"WHERE o.product_id IN ({marks}) ORDER BY o.create_time DESC",
+                list(id_set),
             )
-            rows = cur.fetchall()
+            rows.extend(cur.fetchall())
+            if name_to_id:
+                cur.execute(
+                    f"SELECT {select_cols} FROM {TABLE} o "
+                    "LEFT JOIN `logistics` l ON o.waybill = l.waybill "
+                    "WHERE o.product_id IS NULL OR o.product_id='' "
+                    "ORDER BY o.create_time DESC"
+                )
+                rows.extend(cur.fetchall())
     finally:
         conn.close()
 
+    buyers = {pid: set() for pid in stats}
     for r in rows:
         pid = str(r.get("product_id") or "")
         if pid not in stats:
@@ -1039,14 +1120,20 @@ def product_order_stats(products):
         item["sales_amount"] += entry["amount"]
         item["order_count"] += 1
         if entry["user_id"]:
-            item["_buyers"].add(entry["user_id"])
+            buyers[pid].add(entry["user_id"])
         item["orders"].append(entry)
 
-    for item in stats.values():
-        item["buyer_count"] = len(item["_buyers"])
+    for pid, item in stats.items():
+        item["buyer_count"] = len(buyers[pid])
         item["sales_amount"] = round(item["sales_amount"], 2)
-        del item["_buyers"]
     return stats
+
+def _merge_stat(item, row):
+    """把聚合查询的一行合并进单个商品的汇总。"""
+    item["sales"] += int(row.get("sales") or 0)
+    item["sales_amount"] = round(item["sales_amount"] + float(row.get("amount") or 0), 2)
+    item["order_count"] += int(row.get("order_count") or 0)
+    item["buyer_count"] += int(row.get("buyer_count") or 0)
 
 def _order_owned_by(order, product_ids, product_names, strict=False, merchant_id=None):
     """订单是否属于该商户。

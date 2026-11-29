@@ -10,8 +10,8 @@
 ARG PYTHON_BASE=docker.m.daocloud.io/library/python:3.11-slim
 FROM ${PYTHON_BASE}
 
-# 镜像内容版本：集群.py 用它判断要不要重建（缺 store.py 的旧镜像会下单失败）
-LABEL kb.worker.schema="4"
+# 镜像内容版本：集群.py 用它判断要不要重建（缺失或旧版 store.py 的镜像会下单失败）
+LABEL kb.worker.schema="5"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -35,8 +35,6 @@ COPY 公共/inventory.py /app/公共/inventory.py
 COPY 公共/store.py /app/公共/store.py
 COPY 公共/platform_state.py /app/公共/platform_state.py
 COPY 公共/chat_store.py /app/公共/chat_store.py
-COPY 商户界面/products.json /app/商户界面/products.json
-COPY 商户界面/platform_state.json /app/商户界面/platform_state.json
 
 COPY 售后/__init__.py /app/售后/__init__.py
 COPY 售后/order.py /app/售后/order.py

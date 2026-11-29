@@ -135,8 +135,8 @@ python3 -m venv .venv
 │
 ├── 商户界面/                商户后台数据目录（页面已移至 前端/商户界面.html）
 │   ├── 后端服务 server.py        启动器（实际启动主后端 Flask）
-│   ├── products.json             商品数据（与客户前端共享）
-│   └── chat.json / images/       旧会话文件（历史数据，已迁到 MongoDB）与上传图片
+│   ├── images/                   商家上传的商品图片
+│   └── chat.json                 旧会话文件（历史数据，已迁到 MongoDB）
 │
 ├── 物流/                    物流模块
 │   ├── waybill.py           退换货单号生成 / 送达计时（订单运单号由商家填写）
@@ -397,8 +397,8 @@ return_intent_text / return_intent_at`（`公共/chat_store.py · mark_return_in
 ```
 
 清空 MySQL 业务表（user / merchant / order / return_order / logistics / review /  
-address_book / chat_log / operate_log）、MongoDB 聊天与行为集合、商品（products.json）、  
-平台管控状态、知识库映射、商品资料（`商品咨询/*.md`）与商家上传图片；  
+address_book / chat_log / operate_log / product / platform_* / merchant_wallet / merchant_ledger）、  
+MongoDB 聊天与行为集合、知识库映射、商品资料（`商品咨询/*.md`）与商家上传图片；  
 **保留** `cs.region`（省市区参考数据，选地址靠它）与 `售后/admin.json`（平台管理员账号）。  
 Dify 知识库里的文档不在清理范围内，需要时在 Dify 里手动删。
 

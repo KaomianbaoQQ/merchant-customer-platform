@@ -85,7 +85,7 @@ def api_merchant_products():
         return err
     products = store.list_products(owner_id=m["id"], include_offline=True)
     from 公共.platform_state import product_state
-    stats = product_order_stats(products)
+    stats = product_order_stats(products, include_orders=False)
     for p in products:
         s = stats.get(str(p.get("id"))) or {}
         st = product_state(p.get("id"))

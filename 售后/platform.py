@@ -66,58 +66,81 @@ def _all_products():
     return store.list_products(include_offline=True)
 
 def _product_sales(products=None):
-    """按商品汇总销量：{product_id: {"sales", "amount", "order_count", "buyers"}}。"""
+    """按商品汇总销量：{product_id: {"sales", "amount", "order_count", "buyers"}}。
+
+    汇总交给 MySQL GROUP BY，不再把所有订单读到 Python 里循环
+    （9.6 万单时列表接口会卡十几秒）。
+    """
     products = products if products is not None else _all_products()
-    by_id = {str(p.get("id")): str(p.get("id")) for p in products if p.get("id")}
-    by_name = {}
+    ids = [str(p.get("id")) for p in products if p.get("id")]
+    if not ids:
+        return {}
+    marks = ",".join(["%s"] * len(ids))
+    agg = ("SUM(COALESCE(NULLIF(`quantity`, 0), 1)) AS sales, "
+           "SUM(`price` * COALESCE(NULLIF(`quantity`, 0), 1)) AS amount, "
+           "COUNT(*) AS order_count, "
+           "COUNT(DISTINCT NULLIF(`user_id`, '')) AS buyers")
+    rows = _safe(
+        f"SELECT `product_id`, {agg} FROM `order` "
+        f"WHERE `product_id` IN ({marks}) GROUP BY `product_id`",
+        ids,
+    )
+    # 老订单没有 product_id 时按商品名兜底（正常数据里为 0 条）
     from 售后.order import base_goodsname
-    for p in products:
-        if p.get("id"):
-            by_name[base_goodsname(p.get("name"))] = str(p.get("id"))
+    name_to_id = {base_goodsname(p.get("name")): str(p.get("id"))
+                  for p in products if p.get("id")}
+    legacy = _safe(
+        f"SELECT `goodsname`, {agg} FROM `order` "
+        "WHERE `product_id` IS NULL OR `product_id`='' GROUP BY `goodsname`"
+    )
 
     stats = {}
-    for o in _all_orders():
-        pid = str(o.get("product_id") or "")
-        if pid not in by_id:
-            pid = by_name.get(base_goodsname(o.get("goodsname"))) or ""
+    for r in rows + legacy:
+        pid = str(r.get("product_id") or "")
         if not pid:
+            pid = name_to_id.get(base_goodsname(r.get("goodsname"))) or ""
+        if pid not in ids:
             continue
         item = stats.setdefault(pid, {
-            "sales": 0, "amount": 0.0, "order_count": 0, "buyers": set(),
+            "sales": 0, "amount": 0.0, "order_count": 0, "buyers": 0,
         })
-        qty = int(o.get("quantity") or 0)
-        item["sales"] += qty
-        item["amount"] = round(item["amount"] + _amount(o), 2)
-        item["order_count"] += 1
-        item["buyers"].add(str(o.get("user_id") or ""))
+        item["sales"] += int(r.get("sales") or 0)
+        item["amount"] = round(item["amount"] + float(r.get("amount") or 0), 2)
+        item["order_count"] += int(r.get("order_count") or 0)
+        item["buyers"] += int(r.get("buyers") or 0)
     return stats
 
 def _merchant_sales(products=None):
     """按商家汇总销量：{merchant_id: {...}}。订单优先按 merchant_id 归属，老订单按商品归属兜底。"""
-    products = products if products is not None else _all_products()
-    pid_owner = {str(p.get("id")): str(p.get("owner_id") or "") for p in products if p.get("id")}
-    from 售后.order import base_goodsname
-    name_owner = {}
-    for p in products:
-        if p.get("owner_id"):
-            name_owner.setdefault(base_goodsname(p.get("name")), str(p["owner_id"]))
-
+    agg = ("COUNT(*) AS order_count, "
+           "SUM(COALESCE(NULLIF(`quantity`, 0), 1)) AS sales, "
+           "SUM(`price` * COALESCE(NULLIF(`quantity`, 0), 1)) AS amount, "
+           "COUNT(DISTINCT NULLIF(`user_id`, '')) AS buyers")
+    # 新订单都有 merchant_id：直接按列分组，不再逐行 LEFT JOIN 商品表
+    rows = _safe(
+        f"SELECT `merchant_id`, {agg} FROM `order` "
+        "WHERE `merchant_id` IS NOT NULL AND `merchant_id` <> '' "
+        "GROUP BY `merchant_id`"
+    )
+    # 老订单没有 merchant_id：按商品归属兜底（正常数据里为 0 条）
+    legacy = _safe(
+        f"SELECT p.`owner_id` AS merchant_id, {agg} "
+        "FROM `order` o JOIN `product` p ON p.id = o.`product_id` "
+        "WHERE o.`merchant_id` IS NULL OR o.`merchant_id` = '' "
+        "GROUP BY p.`owner_id`"
+    )
     stats = {}
-    for o in _all_orders():
-        owner = str(o.get("merchant_id") or "")
-        if not owner:
-            owner = pid_owner.get(str(o.get("product_id") or "")) or \
-                name_owner.get(base_goodsname(o.get("goodsname"))) or ""
-        if not owner:
+    for r in rows + legacy:
+        mid = str(r.get("merchant_id") or "")
+        if not mid:
             continue
-        item = stats.setdefault(owner, {
-            "order_count": 0, "sales": 0, "amount": 0.0, "buyers": set(),
+        item = stats.setdefault(mid, {
+            "order_count": 0, "sales": 0, "amount": 0.0, "buyers": 0,
         })
-        qty = int(o.get("quantity") or 0)
-        item["order_count"] += 1
-        item["sales"] += qty
-        item["amount"] = round(item["amount"] + _amount(o), 2)
-        item["buyers"].add(str(o.get("user_id") or ""))
+        item["order_count"] += int(r.get("order_count") or 0)
+        item["sales"] += int(r.get("sales") or 0)
+        item["amount"] = round(item["amount"] + float(r.get("amount") or 0), 2)
+        item["buyers"] += int(r.get("buyers") or 0)
     return stats
 
 def _merchant_rows():
@@ -142,8 +165,13 @@ def overview():
     products = _all_products()
     merchants = _merchant_rows()
     users = _user_rows()
-    orders = _all_orders()
-    offline = [p for p in products if platform_state.is_product_offline(p.get("id"))]
+    totals = (_safe(
+        "SELECT COUNT(*) AS n, "
+        "COALESCE(SUM(`price` * COALESCE(NULLIF(`quantity`, 0), 1)), 0) AS amount "
+        "FROM `order`"
+    ) or [{}])[0]
+    offline = [p for p in products if str(p.get("id")) in
+               platform_state.offline_product_ids()]
 
     state_counts = {"disabled": 0, "muted": 0}
     for m in merchants:
@@ -153,7 +181,7 @@ def overview():
         if st["muted"]:
             state_counts["muted"] += 1
 
-    total_amount = round(sum(_amount(o) for o in orders), 2)
+    total_amount = round(float(totals.get("amount") or 0), 2)
     arbitrations = list_arbitrations()
 
     return {
@@ -161,7 +189,7 @@ def overview():
         "user_count": len(users),
         "product_count": len(products),
         "offline_count": len(offline),
-        "order_count": len(orders),
+        "order_count": int(totals.get("n") or 0),
         "order_amount": total_amount,
         "arbitration_count": len(arbitrations),
         "disabled_count": state_counts["disabled"],
@@ -189,6 +217,8 @@ def list_merchants():
                 break
 
     result = []
+    # 下架状态一次取全，避免每个商品各查一次数据库
+    offline_ids = platform_state.offline_product_ids()
     # 会话只在循环外全量读一次，按 merchant_id 建索引后再查（避免 O(商家×会话) 重复读 Mongo）
     convs_by_mid = {}
     for c in store.list_conversations():
@@ -215,12 +245,12 @@ def list_merchants():
             "total_fine": balance["total_fine"],
             "product_count": len(own_products),
             "offline_count": sum(
-                1 for p in own_products if platform_state.is_product_offline(p.get("id"))
+                1 for p in own_products if str(p.get("id")) in offline_ids
             ),
             "order_count": int(s.get("order_count") or 0),
             "sales": int(s.get("sales") or 0),
             "sales_amount": round(float(s.get("amount") or 0), 2),
-            "buyer_count": len(s.get("buyers") or []),
+            "buyer_count": int(s.get("buyers") or 0),
             "fine_total": platform_state.fine_total(mid),
             "review_count": rs["count"],
             "review_avg": round(rs["sum"] / rs["count"], 1) if rs["count"] else 0,
@@ -251,7 +281,7 @@ def merchant_detail(mid):
             "views": int(p.get("views") or 0),
             "sales": int(s.get("sales") or 0),
             "sales_amount": round(float(s.get("amount") or 0), 2),
-            "buyer_count": len(s.get("buyers") or []),
+            "buyer_count": int(s.get("buyers") or 0),
             "offline": st["offline"],
             "offline_reason": st["reason"],
             "offline_time": st["time"],
