@@ -78,6 +78,22 @@ cs_dump.sql
 # 商户后台运行期状态与锁文件（含会话/登录态）
 商户界面/platform_state.json
 商户界面/.platform_state.lock
+
+# ===== 压测包运行期产物：禁止提交 =====
+# config.json / tokens.json 里有上万条真实签发的顾客令牌，share.json 是访问密钥，
+# 压测链接等同于口令。页面和脚本本身要留，只忽略这些生成结果。
+伙伴压测包.zip
+伙伴压测包/config.json
+伙伴压测包/tokens.json
+伙伴压测包/share.json
+伙伴压测包/压测链接.txt
+伙伴压测包/说明.txt
+
+# 浏览器池运行期密钥（本地生成的 RSA 私钥，绝不入库）
+var/
+
+# 压测临时日志
+/tmp/poc_*.log
 # 损坏自愈时留的副本，可能含真实业务数据
 */*.corrupt.*
 # 集群状态文件的原子写备份与临时文件

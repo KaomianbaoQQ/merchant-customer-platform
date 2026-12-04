@@ -86,8 +86,16 @@ def api_platform_purchase():
     err = _require_admin()
     if err:
         return err
-    return jsonify({
+    payload = {
         "ok": True,
         "products": predict_mod.product_prospects(),
         "top": predict_mod.top_prospects(k=30),
-    })
+    }
+    # 浏览器计算池的预计算结果只做对照，不替代现算：
+    # 池子不在线、任务没跑完、缓存过期时这里都是 None，接口行为不变。
+    try:
+        from 分布式.浏览器池 import 调度 as pool_sched
+        payload["pool"] = pool_sched.cache_summary(k=10)
+    except Exception:
+        payload["pool"] = None
+    return jsonify(payload)

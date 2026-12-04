@@ -789,6 +789,36 @@ def api_platform_cluster_ping():
         }), 503
 
 
+@bp.get("/browser-pool")
+def api_platform_cluster_browser_pool():
+    """浏览器计算池：队列进度（来自 Redis）+ 在线机器与槽位（来自网关）。
+
+    网关跑在 分布/server.js，和平台不是同一个进程；连不上时只返回队列部分，
+    不让整个接口失败。
+    """
+    err = _require_admin()
+    if err:
+        return err
+
+    out = {"ok": True, "gateway": None, "tasks": None, "errors": []}
+    try:
+        from 分布式.浏览器池 import 调度 as pool_sched
+        out["tasks"] = pool_sched.stats()
+    except Exception as exc:
+        out["errors"].append(f"任务队列：{exc}")
+
+    try:
+        from 分布式.浏览器池.配置 import settings as pool_settings
+        base = str(pool_settings().get("gateway_url") or "").rstrip("/")
+        if base:
+            with urllib.request.urlopen(base + "/api/pool/stats", timeout=3) as resp:
+                out["gateway"] = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        out["errors"].append(f"网关：{exc}")
+
+    return jsonify(out)
+
+
 # ---------------------------------------------------------------------------
 # 集群管理（写操作）：只动 A 的名单与本机进程
 # ---------------------------------------------------------------------------

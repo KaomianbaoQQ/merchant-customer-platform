@@ -193,30 +193,72 @@ def stop_funnel():
     run(["tailscale", "funnel", "reset"], timeout=30)
 
 
+def _last_reason(offset):
+    """从本次日志里挑一句最能说明问题的，别让「地址没出来」这种话盖住真因。"""
+    try:
+        with open(LOG_FILE, encoding="utf-8", errors="ignore") as f:
+            if offset:
+                f.seek(offset)
+            text = f.read()
+    except OSError:
+        return ""
+    for pattern, label in (
+        (r"status 429", "Cloudflare 限流（429）：免账号隧道创建太频繁，等 1～2 分钟再点一次"),
+        (r"no such host", "DNS 解析失败：检查网络或代理"),
+        (r"TLS handshake|tls: first record", "TLS 握手中断：代理软件在拦 cloudflared，请设为直连"),
+        (r"failed to request quick Tunnel", "Cloudflare 拒绝了隧道申请"),
+    ):
+        if re.search(pattern, text, re.I):
+            return label
+    for line in reversed(text.splitlines()):
+        if "ERR" in line or "failed" in line.lower():
+            return line.strip()[:160]
+    return ""
+
+
 def start_quick(port, log_handle):
-    """启动 cloudflared 快速隧道，返回 (Popen, url, 错误说明)。"""
+    """启动 cloudflared 快速隧道，返回 (Popen, url, 错误说明)。
+
+    免账号隧道经常被 Cloudflare 限流（429），所以这里像 .command 那样重试：
+    换协议 + 指数退避，最多 4 次。失败时把真正的原因带回给界面。
+    """
     exe = which("cloudflared")
     if not exe:
         return None, "", "未找到 cloudflared，请先执行：brew install cloudflared"
-    # 只认本次启动后新写入的地址，避免读到上一次运行的旧 URL
-    offset = log_handle.tell() if hasattr(log_handle, "tell") else 0
-    # 固定 HTTP/2（走 443）：部分网络封 QUIC（7844），会反复掉线报 1033 / 522
-    proc = subprocess.Popen(
-        [exe, "tunnel", "--no-autoupdate", "--protocol", "http2",
-         "--url", f"http://127.0.0.1:{port}"],
-        stdout=log_handle, stderr=log_handle, text=True,
-    )
-    url = ""
-    for _ in range(60):
-        if proc.poll() is not None:
-            break
-        url = read_quick_url(offset)
-        if url:
-            break
-        time.sleep(1)
-    if not url:
-        return proc, "", "隧道地址没出来，请看「公网日志.txt」"
-    return proc, url, ""
+
+    last_err = ""
+    wait = 3
+    protocols = (["--protocol", "http2"], [], ["--protocol", "http2"], [])
+    for attempt, proto in enumerate(protocols, 1):
+        # 只认本次尝试后新写入的地址，避免读到旧 URL
+        offset = log_handle.tell() if hasattr(log_handle, "tell") else 0
+        # 固定 HTTP/2（走 443）：部分网络封 QUIC（7844），会反复掉线报 1033 / 522
+        proc = subprocess.Popen(
+            [exe, "tunnel", "--no-autoupdate", *proto,
+             "--url", f"http://127.0.0.1:{port}"],
+            stdout=log_handle, stderr=log_handle, text=True,
+        )
+        url = ""
+        for _ in range(50):
+            if proc.poll() is not None:
+                break
+            url = read_quick_url(offset)
+            if url:
+                return proc, url, ""
+            time.sleep(0.5)
+
+        last_err = _last_reason(offset) or "隧道地址没出来"
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        if attempt < len(protocols):
+            log(f"第 {attempt} 次建立隧道失败（{last_err}），{wait}s 后重试…")
+            time.sleep(wait)
+            wait *= 2
+
+    return None, "", last_err + "（已重试 4 次）"
 
 
 def read_quick_url(offset=0):
@@ -331,6 +373,9 @@ def cmd_start(port, provider, foreground, with_backend=False):
 
 def daemonize(port, provider, with_backend=False):
     """双 fork 脱离终端：父进程立刻返回，孙进程常驻。"""
+    # 先清掉上一次的失败信息：父进程会立刻开始轮询状态，
+    # 不清的话它会读到旧的 error，把本次启动误判成失败。
+    write_state(error="")
     first = os.fork()
     if first > 0:
         # 等孙进程把地址写进状态文件，最多 90 秒（首次建隧道可能要十几秒）

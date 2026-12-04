@@ -167,7 +167,45 @@ PUB_URL="$("$PY" 工具/公网服务.py start 2>/dev/null | tail -n 1)"
 if [ -n "${PUB_URL}" ]; then
   echo "✅ 公网已发布：${PUB_URL}"
 else
-  echo "⚠️ 公网通道没开起来，可在平台管理 →「公网访问」重试，或看 公网日志.txt"
+  echo "⚠️ 公网通道没开起来（原因见 公网日志.txt），稍后可双击 工具/公网访问.command 重试"
+fi
+
+# ---------- 6.5 压测网关（Node 3000 + 第二条隧道）----------
+# 压测页必须和下单接口同源，否则浏览器读不到状态码、统计不出结果，
+# 所以由网关托管 /load 并把 /api/v2/orders 转发给后端。
+# 注意：上面那条隧道指向 8000（商城），是另一个域名，它下面没有 /load。
+LOAD_LINK=""
+GW_DIR="$(cd ../分布 2>/dev/null && pwd || true)"
+if [ -n "${GW_DIR}" ] && [ -f "${GW_DIR}/server.js" ]; then
+  echo "正在准备压测网关…"
+  if ! lsof -nP -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1; then
+    (cd "$GW_DIR" && nohup node server.js > /tmp/poc_gateway.log 2>&1 &)
+    for _ in 1 2 3 4 5; do
+      sleep 1
+      lsof -nP -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1 && break
+    done
+  fi
+  if lsof -nP -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1; then
+    # 已有隧道就复用，别再起一个（否则每次都多留一个 cloudflared 进程）
+    if ! pgrep -f "cloudflared tunnel.*127.0.0.1:3000" >/dev/null 2>&1; then
+      (nohup cloudflared tunnel --no-autoupdate --protocol http2 \
+        --url http://127.0.0.1:3000 > /tmp/poc_gw_tunnel.log 2>&1 &)
+    fi
+    GW_TUN=""
+    for _ in $(seq 1 40); do
+      GW_TUN=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/poc_gw_tunnel.log 2>/dev/null | head -1)
+      [ -n "${GW_TUN}" ] && break
+      sleep 1
+    done
+    if [ -n "${GW_TUN}" ]; then
+      bash 伙伴压测包/准备.sh "$GW_TUN" > /tmp/poc_prep.log 2>&1
+      LOAD_LINK=$(head -n 1 伙伴压测包/压测链接.txt 2>/dev/null | tr -d '[:space:]')
+    else
+      echo "⚠️ 压测隧道没建起来（Cloudflare 限流时常见），看 /tmp/poc_gw_tunnel.log"
+    fi
+  else
+    echo "⚠️ 压测网关没起来，看 /tmp/poc_gateway.log"
+  fi
 fi
 
 # ---------- 7. 三个网页 ----------
@@ -179,7 +217,14 @@ echo "商家后台： ${LOCAL}/merchant"
 echo "平台管理： ${LOCAL}/platform   （管理员 admin / 12345，内含「集群数据」页）"
 echo "集群状态： http://127.0.0.1:8899/"
 echo "Dify：     ${DIFY_URL}"
-echo "公网访问： ${PUB_URL:-未开启（平台管理 →「公网访问」可一键开启）}"
+echo "公网访问： ${PUB_URL:-未开启（双击 工具/公网访问.command 可重试）}"
+if [ -n "${LOAD_LINK}" ]; then
+  echo "秒杀压测： ${LOAD_LINK}"
+  echo "           ↑ 这条发给伙伴，浏览器打开就能压测（不是商城首页）"
+  printf '%s' "${LOAD_LINK}" | pbcopy 2>/dev/null && echo "           （已复制到剪贴板）"
+else
+  echo "秒杀压测： 未生成，看 /tmp/poc_prep.log"
+fi
 echo ""
 
 if [ -n "${PID}" ]; then

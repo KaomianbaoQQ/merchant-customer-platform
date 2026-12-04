@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>秒杀压测 · 参与者</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; background:#f4f6fa; color:#1e293b;
+         font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  .wrap { max-width:860px; margin:0 auto; padding:28px 18px 60px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:#64748b; font-size:13px; margin-bottom:18px; }
+  .card { background:#fff; border:1px solid #e2e8f0; border-radius:12px; padding:18px 20px;
+          box-shadow:0 1px 2px rgba(15,23,42,.04); margin-bottom:14px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; }
+  label { font-size:12px; color:#64748b; display:block; margin-bottom:4px; }
+  input, select { border:1px solid #cbd5e1; border-radius:8px; padding:8px 10px; font-size:14px;
+                  background:#fff; color:#1e293b; width:130px; }
+  .btn { border:1px solid transparent; border-radius:9px; padding:10px 20px; font-size:14px;
+         font-weight:600; cursor:pointer; background:#0f766e; color:#fff; }
+  .btn:disabled { opacity:.45; cursor:not-allowed; }
+  .btn.gray { background:#eef2f7; color:#334155; border-color:#dbe3ee; }
+  .grid { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin:14px 0 4px; }
+  @media(max-width:640px){ .grid{grid-template-columns:1fr 1fr;} }
+  .stat { border:1px solid #e2e8f0; border-radius:9px; padding:10px 12px; }
+  .stat .n { font-size:12px; color:#64748b; }
+  .stat .v { font-size:20px; font-weight:700; margin-top:2px; font-variant-numeric:tabular-nums; }
+  .stat .v small { font-size:11px; font-weight:500; color:#64748b; }
+  .bar { height:7px; background:#eef2f7; border-radius:99px; overflow:hidden; margin-top:12px; }
+  .bar span { display:block; height:100%; width:0; background:#0f766e; transition:width .2s; }
+  pre { background:#0f172a; color:#e2e8f0; border-radius:10px; padding:14px; overflow:auto;
+        font:12px/1.55 ui-monospace,Menlo,Consolas,monospace; margin:0; }
+  .hint { font-size:12px; color:#64748b; margin-top:10px; }
+  .warn { background:#fef2f2; border:1px solid #fecaca; color:#991b1b; border-radius:9px; padding:12px 14px; font-size:13px; }
+  .ok { background:#ecfdf5; border:1px solid #a7f3d0; color:#065f46; border-radius:9px; padding:12px 14px; font-size:13px; }
+  .tag { display:inline-block; padding:2px 8px; border-radius:99px; background:#e2e8f0; font-size:11px; color:#475569; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>秒杀压测 · 参与者</h1>
+  <div class="sub">用你自己的浏览器向平台下单，测试它在真实并发下的表现。不安装任何东西。</div>
+
+  <div id="errorBox"></div>
+
+  <div class="card" id="setupCard">
+    <div class="row">
+      <div><label>本页目标单数</label><input id="orders" type="number" value="100000" min="1"></div>
+      <div><label>压进多少秒</label><input id="window" type="number" value="1" min="0" step="0.5"></div>
+      <div><label>并发连接</label>
+        <select id="conc">
+          <option>16</option><option selected>32</option><option>64</option>
+          <option>96</option><option>128</option>
+        </select>
+      </div>
+      <div><button class="btn" id="startBtn">开始压测</button></div>
+      <div><button class="btn gray" id="stopBtn" disabled>停止</button></div>
+    </div>
+    <div class="hint" id="meta">正在载入配置…</div>
+  </div>
+
+  <div class="card" id="runCard" style="display:none">
+    <div class="grid">
+      <div class="stat"><div class="n">已发出</div><div class="v" id="v-sent">0</div></div>
+      <div class="stat"><div class="n">平台接下 (202)</div><div class="v" id="v-ok">0</div></div>
+      <div class="stat"><div class="n">当前吞吐</div><div class="v" id="v-rps">0 <small>单/秒</small></div></div>
+      <div class="stat"><div class="n">P95 延迟</div><div class="v" id="v-p95">— <small>ms</small></div></div>
+    </div>
+    <div class="bar"><span id="bar"></span></div>
+    <div class="hint" id="liveHint"></div>
+  </div>
+
+  <div class="card" id="reportCard" style="display:none">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <b>报告</b>
+      <button class="btn gray" id="copyBtn">复制报告</button>
+    </div>
+    <pre id="report"></pre>
+  </div>
+
+  <div class="hint">
+    想加大压力：把这个链接<b>多开几个标签页</b>，每个标签页独立发单，总数叠加。
+    手机也能跑，但发热降频后数字会偏低。
+  </div>
+</div>
+
+<script>
+(function () {
+  var KEY = '';
+  try { KEY = new URLSearchParams(location.search).get('k') || ''; } catch (e) { KEY = ''; }
+  var AUTO = /(\?|&)auto=1/.test(location.search);
+
+  var cfg = null, running = false, stopped = false;
+  var target = 0, windowSec = 1, concurrency = 32, rate = 0;
+  var sent = 0, nextAt = 0, seqCounter = 0;
+  var codes = {}, lat = [], startedAt = 0, finishedAt = 0, inFlight = 0;
+  var timer = null;
+
+  function $(id) { return document.getElementById(id); }
+  function now() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
+  function el(tag, cls) { var e = document.createElement(tag); if (cls) e.className = cls; return e; }
+  function fail(msg) {
+    var box = $('errorBox');
+    box.innerHTML = '';
+    var d = el('div', 'warn');
+    d.innerHTML = msg;
+    box.appendChild(d);
+  }
+  function fmt(n) { return Number(n || 0).toLocaleString('zh-CN'); }
+
+  function uuid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID().replace(/-/g, '');
+    if (window.crypto && crypto.getRandomValues) {
+      var b = new Uint8Array(12); crypto.getRandomValues(b);
+      var s = ''; for (var i = 0; i < b.length; i++) s += ('0' + b[i].toString(16)).slice(-2);
+      return s;
+    }
+    return Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2);
+  }
+
+  // file:// 打开时浏览器会因为跨域限制读不到响应，直接引导用链接
+  if (location.protocol === 'file:') {
+    fail('<b>不要双击本地文件打开。</b><br>请用发给你的 <b>https 链接</b> 打开本页（形如 https://…/load/load.html?k=…）。');
+    $('setupCard').style.display = 'none';
+    return;
+  }
+  if (!KEY) { fail('链接不完整：缺少 <b>k</b> 参数，请重新向发起人索取链接。'); $('setupCard').style.display = 'none'; return; }
+
+  fetch('config.json?k=' + encodeURIComponent(KEY), { cache: 'no-store' })
+    .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function (data) {
+      cfg = data;
+      target = (cfg.target_orders || 100000) | 0;
+      windowSec = Number(cfg.window || 1);
+      concurrency = (cfg.concurrency || 32) | 0;
+      $('orders').value = target;
+      $('window').value = windowSec;
+      $('conc').value = String(concurrency);
+      $('meta').innerHTML = '目标 <span class="tag">' + fmt(target) + ' 单 / ' + windowSec + ' 秒</span> ' +
+        '顾客令牌 <span class="tag">' + ((cfg.tokens || []).length) + ' 个</span> ' +
+        '商品 <span class="tag">' + (cfg.product_name || '—') + '</span>';
+      if (AUTO) start();
+    })
+    .catch(function (e) {
+      fail('配置读取失败（' + e.message + '）。可能是链接过期，请向发起人重新索取。');
+    });
+
+  function body(seq) {
+    return JSON.stringify({
+      request_id: (cfg.tag || 'poc') + '-' + uuid(),
+      province: cfg.region[0], city: cfg.region[1], district: cfg.region[2],
+      detail: '压测地址' + (seq % 99999) + '号',
+      receiver_name: '压测收货人',
+      phone: '1' + ('0000000000' + (seq % 10000000000)).slice(-10),
+      items: cfg.items
+    });
+  }
+
+  function pace() {
+    if (!rate) return Promise.resolve();
+    var interval = 1000 / rate;
+    var t = now();
+    if (nextAt < t) nextAt = t;
+    nextAt += interval;
+    var delay = nextAt - t;
+    if (delay <= 0) return Promise.resolve();
+    return new Promise(function (res) { setTimeout(res, delay); });
+  }
+
+  function sendOne(seq) {
+    var t0 = now();
+    var token = cfg.tokens[seq % cfg.tokens.length];
+    var controller = window.AbortController ? new AbortController() : null;
+    if (controller) setTimeout(function () { try { controller.abort(); } catch (e) {} }, 20000);
+
+    inFlight++;
+    // 必须同源：页面和下单接口在同一个域名下，浏览器才读得到状态码
+    return fetch(location.origin + '/api/v2/orders/async', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + token,
+        'X-Request-Id': (cfg.tag || 'poc') + '-' + seq
+      },
+      body: body(seq),
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined
+    }).then(function (res) {
+      return res.text().then(function () { return res.status; });
+    }).then(function (status) {
+      record(status, now() - t0);
+    }).catch(function () {
+      record(0, now() - t0);
+    });
+  }
+
+  function record(status, ms) {
+    inFlight = Math.max(0, inFlight - 1);
+    codes[status] = (codes[status] || 0) + 1;
+    lat.push(ms);
+  }
+
+  function worker() {
+    if (stopped || sent >= target) return Promise.resolve();
+    var seq = seqCounter++;
+    sent++;
+    return pace().then(function () { return sendOne(seq); }).then(worker);
+  }
+
+  function start() {
+    if (running) return;
+    running = true; stopped = false;
+    target = Math.max(1, parseInt($('orders').value, 10) || 1);
+    windowSec = Math.max(0, parseFloat($('window').value) || 0);
+    concurrency = parseInt($('conc').value, 10) || 32;
+    rate = windowSec > 0 ? target / windowSec : 0;
+
+    sent = 0; seqCounter = 0; codes = {}; lat = []; nextAt = 0; inFlight = 0;
+    startedAt = now(); finishedAt = 0;
+
+    $('startBtn').disabled = true; $('stopBtn').disabled = false;
+    $('runCard').style.display = 'block'; $('reportCard').style.display = 'none';
+    $('liveHint').textContent = '单标签页上限约几千到一万单/秒，不够就多开标签页。';
+
+    var loops = [];
+    for (var i = 0; i < concurrency; i++) loops.push(worker());
+    Promise.all(loops).then(finish);
+    timer = setInterval(paint, 250);
+  }
+
+  function paint() {
+    var elapsed = Math.max(1, (now() - startedAt) / 1000);
+    var ok = codes[202] || 0;
+    $('v-sent').textContent = fmt(sent);
+    $('v-ok').textContent = fmt(ok);
+    $('v-rps').innerHTML = fmt(Math.round(sent / elapsed)) + ' <small>单/秒</small>';
+    if (lat.length) {
+      var s = lat.slice().sort(function (a, b) { return a - b; });
+      $('v-p95').innerHTML = Math.round(s[Math.floor(s.length * 0.95)]) + ' <small>ms</small>';
+    }
+    $('bar').style.width = Math.min(100, (sent / target) * 100) + '%';
+  }
+
+  function finish() {
+    running = false;
+    finishedAt = now();
+    clearInterval(timer);
+    $('startBtn').disabled = false; $('stopBtn').disabled = true;
+    paint();
+
+    var elapsed = Math.max(0.001, (finishedAt - startedAt) / 1000);
+    var sorted = lat.slice().sort(function (a, b) { return a - b; });
+    function pct(p) { return sorted.length ? Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))]) : 0; }
+    var ok = codes[202] || 0;
+    var rps = sent / elapsed;
+    var targetRps = rate || rps;
+
+    var lines = [];
+    lines.push('时间       ' + new Date().toLocaleString('zh-CN'));
+    lines.push('目标       ' + fmt(target) + ' 单 / ' + windowSec + ' 秒');
+    lines.push('已发出     ' + fmt(sent) + ' 单');
+    lines.push('平台接下   ' + fmt(ok) + ' 单（' + (sent ? (ok / sent * 100).toFixed(1) : '0') + '%）');
+    lines.push('实际耗时   ' + elapsed.toFixed(2) + ' 秒');
+    lines.push('实测吞吐   ' + fmt(Math.round(rps)) + ' 单/秒');
+    if (rate) lines.push('目标吞吐   ' + fmt(Math.round(targetRps)) + ' 单/秒，相差 ' + (rps ? (targetRps / rps).toFixed(1) : '-') + ' 倍');
+    lines.push('状态码     ' + JSON.stringify(codes));
+    lines.push('延迟       P50 ' + pct(0.50) + 'ms / P95 ' + pct(0.95) + 'ms / P99 ' + pct(0.99) + 'ms');
+    if (codes[0]) lines.push('');
+    if (codes[0]) lines.push('⚠ ' + fmt(codes[0]) + ' 个请求没拿到响应（超时或被拒绝），这就是平台真正顶不住的部分。');
+    if (ok === sent && sent > 0) lines.push('✓ 全部被接收，瓶颈还没到，可以把单数或并发再加大。');
+
+    $('report').textContent = lines.join('\n');
+    $('reportCard').style.display = 'block';
+    $('liveHint').textContent = '这一页跑完了。要更大压力：多开几个标签页，或让更多人打开同一个链接。';
+  }
+
+  $('startBtn').onclick = start;
+  $('stopBtn').onclick = function () { stopped = true; };
+  $('copyBtn').onclick = function () {
+    var text = $('report').textContent;
+    var done = function () { $('copyBtn').textContent = '已复制'; setTimeout(function () { $('copyBtn').textContent = '复制报告'; }, 1500); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallback(); });
+    } else { fallback(); }
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) {}
+      document.body.removeChild(ta);
+    }
+  };
+})();
+</script>
+</body>
+</html>
