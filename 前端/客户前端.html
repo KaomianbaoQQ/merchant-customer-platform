@@ -2409,6 +2409,36 @@ function closeAddress(){
   document.getElementById('addressOverlay').classList.remove('open');
 }
 
+/* 异步下单：提交后库存已预占，订单由后台慢慢落库；这里按 request_id 轮询结果。 */
+function newRequestId(){
+  try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch(e){}
+  return 'A' + Date.now() + Math.random().toString(36).slice(2);
+}
+async function pollAsyncOrder(requestId, intervalMs, tip){
+  const interval = Math.max(200, Number(intervalMs) || 800);
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline){
+    await new Promise(function(resolve){ setTimeout(resolve, interval); });
+    try {
+      const res = await fetch(API_ORIGIN + '/api/orders/async/' + encodeURIComponent(requestId), {
+        headers: authHeaders()
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) continue;
+      if (data.status === 'done') return data;
+      if (data.status === 'failed'){
+        tip.classList.remove('ok');
+        tip.textContent = data.error || '订单落库失败，请重试';
+        return null;
+      }
+      tip.textContent = '订单已预占，正在后台确认…';
+    } catch(e){ /* 网络抖动继续轮询 */ }
+  }
+  tip.classList.remove('ok');
+  tip.textContent = '订单正在后台确认，请稍后在「我的订单」查看（单号 ' + requestId + '）';
+  return null;
+}
+
 async function doCheckout(){
   if (!currentUser) { closeAddress(); openLogin(function(){ checkout(); }, '请登录后再下单'); return; }
 
@@ -2430,12 +2460,14 @@ async function doCheckout(){
 
   let succeeded = false;
   try {
+    const requestId = newRequestId();
     const res = await fetch(API_ORIGIN + '/api/orders', {
       method: 'POST',
       headers: authHeaders(),
       body: JSON.stringify({ user: currentUser, province: form.province, city: form.city,
         district: form.district, detail: form.detail,
-        receiver_name: form.receiver_name, phone: form.phone, items: items })
+        receiver_name: form.receiver_name, phone: form.phone, items: items,
+        request_id: requestId })
     });
     const data = await res.json();
 
@@ -2444,16 +2476,22 @@ async function doCheckout(){
       tip.textContent = data.error || '下单失败，请稍后重试';
       return;
     }
+    let okMsg = data.message || '下单成功，等待商家发货';
+    if (data.request_id){
+      tip.textContent = '订单已预占，正在后台确认…';
+      const state = await pollAsyncOrder(data.request_id, data.poll_interval_ms, tip);
+      if (!state) return;
+      okMsg = state.message || okMsg;
+    }
     succeeded = true;
 
     tip.textContent = '';
-    const okMsg = data.message || '下单成功，等待商家发货';
-    
+    tip.classList.remove('ok');
     closeAddress();
     showOrderSuccess(okMsg, addr);
 
     await rememberAddress(form);   // 把这条地址存进地址簿，下次可直接选用
-    await clearCart();             // 清空购物车（服务端或本地）
+    await clearCart();             // 清空购物车（落库成功后再清，避免失败丢单）
     renderCart();
     toast(okMsg);
   } catch (e) {

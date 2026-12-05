@@ -16,7 +16,7 @@ from 售后.review import ensure_tables as ensure_review_tables
 from 物流.repository import ensure_logistics
 from 公共.accounts import ensure_merchant_table
 from 公共.behavior import ensure_indexes as ensure_behavior_indexes
-from 公共 import inventory
+from 公共 import inventory, stock_cache, async_orders
 from .routes import register_routes
 from .public_access import guard
 from . import access_control
@@ -113,6 +113,12 @@ def bootstrap():
     inventory.ensure_tables()
     inventory.sync_all_products()
     access_control.ensure_audit_table()
+    # 异步主链路：库存缓存的一次性种子 + 过期预占清理 + 后台落库线程。
+    # 都放在 bootstrap 里，本地 main.py 与容器 wsgi.py 两条入口都能生效。
+    if async_orders.settings()["enabled"]:
+        stock_cache.ensure_seeded()
+        stock_cache.start_cleanup_worker()
+        async_orders.start_worker()
 
 
 def run_server(host="0.0.0.0", port=8000):

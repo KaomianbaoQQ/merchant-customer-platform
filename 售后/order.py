@@ -754,6 +754,24 @@ def create_checkout_orders(items, operator, address, waybill=None, phone=None,
     finally:
         conn.close()
 
+def find_orders_by_reservation(reservation_id):
+    """按预占单号查已落库的订单 ID（异步 Worker 重投幂等用）。"""
+    rid = _s(reservation_id)
+    if not rid:
+        return []
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT id FROM {TABLE} WHERE reservation_id=%s ORDER BY create_time, id",
+                (rid,),
+            )
+            return [str(r["id"]) for r in (cur.fetchall() or [])]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
 def set_pay_status(reservation_id, status):
     """按库存预占单号批量更新一次结算的订单支付状态。"""
     rid = _s(reservation_id)
@@ -808,8 +826,12 @@ def pay_by_order(order_id, user_id=None):
         return False, "订单已取消或已完成，不能支付"
     if not set_pay_status(rid, "paid"):
         return False, "支付状态更新失败"
-    from 公共 import inventory
-    ok_c, msg_c = inventory.confirm(rid)
+    from 公共 import async_orders, inventory
+    # 异步主链路的预占号以 A 开头：库存实时量在独立缓存里，账面由后台同步。
+    if async_orders.is_async_reservation(rid):
+        ok_c, msg_c = async_orders.confirm_reservation(rid[1:])
+    else:
+        ok_c, msg_c = inventory.confirm(rid)
     if not ok_c:
         # 预占已失效（如超时释放），回滚支付状态并提示重新下单
         set_pay_status(rid, "unpaid")
@@ -1584,11 +1606,15 @@ def cancel_order(order_id, user_id):
     # 库存处理放在订单事务提交之后：预占释放 / 实物回补各自是独立的库存事务，
     # 失败不影响「订单已取消」这个既成事实，但必须打印并把风险告知调用方，不能静默。
     inventory_note = ""
+    from 公共 import async_orders, inventory
+    async_rid = async_orders.is_async_reservation(rid)
     if paid:
         if sku_id and qty > 0:
             try:
-                from 公共 import inventory
-                ok_r, msg_r = inventory.restock(sku_id, qty, reason=f"订单取消退款({oid})")
+                if async_rid:
+                    ok_r, msg_r = async_orders.restock_async(sku_id, qty)
+                else:
+                    ok_r, msg_r = inventory.restock(sku_id, qty, reason=f"订单取消退款({oid})")
             except Exception as e:
                 ok_r, msg_r = False, str(e)
             if not ok_r:
@@ -1596,8 +1622,10 @@ def cancel_order(order_id, user_id):
                 inventory_note = "，库存回补失败，请联系管理员"
     elif rid:
         try:
-            from 公共 import inventory
-            ok_r, msg_r = inventory.release(rid, reason="用户取消订单")
+            if async_rid:
+                ok_r, msg_r = async_orders.release_reservation(rid[1:], "用户取消订单")
+            else:
+                ok_r, msg_r = inventory.release(rid, reason="用户取消订单")
         except Exception as e:
             ok_r, msg_r = False, str(e)
         if not ok_r:

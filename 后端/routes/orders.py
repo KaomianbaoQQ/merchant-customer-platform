@@ -100,8 +100,51 @@ def api_orders():
             "offline": blocked,
         }), 409
 
+    # 服务端重新校验商品 / SKU / 价格并合并数量；异步与同步链路共用这一份结果。
+    from 公共 import inventory
+    ok, msg, lines = inventory.normalize_order_items(items)
+    if not ok:
+        return jsonify({"ok": False, "error": msg}), 400
+
+    from 公共 import async_orders, stock_cache
+    rid = str(data.get("request_id") or request.headers.get("X-Request-Id") or "").strip()
+    if not rid:
+        rid = async_orders.new_request_id()
+    if not async_orders.valid_request_id(rid) or len(rid) > 63:
+        return jsonify({"ok": False, "error": "request_id 只能是 1-63 位字母、数字、下划线或连字符"}), 400
+
+    if async_orders.settings()["enabled"]:
+        if stock_cache.available():
+            payload = {
+                "request_id": rid,
+                "user": {"id": str(user["id"]), "name": str(user.get("name") or ""),
+                         "role": "user"},
+                "items": items,
+                "lines": lines,
+                "address": address,
+                "phone": phone,
+                "receiver_name": receiver_name,
+            }
+            ok, msg, rid = async_orders.submit(payload)
+            if not ok:
+                code = 409 if "库存不足" in str(msg) else 503 if "失败" in str(msg) else 400
+                return jsonify({"ok": False, "error": msg, "request_id": rid}), code
+            if isinstance(msg, dict):
+                return jsonify({"ok": True, **msg}), 202
+            return jsonify({
+                "ok": True,
+                "request_id": rid,
+                "status": msg,
+                "poll_url": f"/api/orders/async/{rid}",
+                "poll_interval_ms": async_orders.settings()["poll_interval_ms"],
+                "message": "订单已预占，正在后台落库",
+            }), 202
+        if not async_orders.settings()["fallback_to_sync"]:
+            return jsonify({"ok": False, "error": "库存缓存不可用，订单暂不能提交"}), 503
+        # 缓存不可用时回退原同步链路：宁可慢一点，也不能让顾客下不了单。
+
     ok, msg, order_ids = create_checkout_orders(
-        items, user, address, None, phone=phone, receiver_name=receiver_name
+        items, user, address, None, phone=phone, receiver_name=receiver_name, lines=lines
     )
     if not ok:
         return jsonify({"ok": False, "error": msg}), 400
@@ -124,6 +167,15 @@ def api_orders():
         "message": msg,
         "order_ids": order_ids,
     })
+
+@bp.get("/orders/async/<request_id>")
+def api_async_order_status(request_id):
+    """异步下单落库状态：queued / processing / done / failed。"""
+    from 公共 import async_orders
+    state = async_orders.get_status(request_id)
+    if state is None:
+        return jsonify({"ok": False, "error": "request_id 不存在或已过期"}), 404
+    return jsonify({"ok": True, **state})
 
 @bp.post("/orders/<order_id>/confirm")
 def api_confirm_receipt(order_id):

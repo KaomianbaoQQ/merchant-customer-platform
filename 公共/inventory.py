@@ -50,6 +50,18 @@ class InsufficientStock(Exception):
         self.need = need
         self.available = available
 
+def _refresh_cache(sku_id):
+    """账面库存被商户改动后同步一次缓存；异步链路关闭时是空操作。"""
+    try:
+        from .async_config import settings as async_settings
+        if not async_settings()["enabled"]:
+            return
+        from .stock_cache import refresh_sku
+        refresh_sku(sku_id)
+    except Exception:
+        # 缓存只是加速层，写失败不能让已经成功的库存变更回滚
+        pass
+
 def settings():
     """读取 config.json 的 inventory 段，缺失项用默认值补齐。"""
     try:
@@ -195,6 +207,7 @@ def sync_skus(product, stocks=None):
     pid = str((product or {}).get("id") or "").strip()
     merchant_id = str((product or {}).get("owner_id") or "").strip()
     stocks = stocks if isinstance(stocks, dict) else {}
+    refresh_ids = set(stocks)
     conn = _conn()
     try:
         with conn.cursor() as cur:
@@ -210,6 +223,8 @@ def sync_skus(product, stocks=None):
                     (sid, pid, merchant_id or None, d["name"], d["price"],
                      int(settings()["default_stock"])),
                 )
+                if cur.rowcount == 1:  # 新 SKU：缓存里也要有可售量
+                    refresh_ids.add(sid)
                 if sid in stocks:
                     try:
                         target = max(0, int(stocks[sid]))
@@ -223,6 +238,8 @@ def sync_skus(product, stocks=None):
                     if cur.rowcount == 0:
                         raise InsufficientStock(d["name"], target, -1)
         conn.commit()
+        for sid in refresh_ids:
+            _refresh_cache(sid)
         return True, "SKU 库存已同步", defs
     except InsufficientStock as e:
         conn.rollback()
@@ -281,6 +298,7 @@ def adjust_stock(sku_id, delta, reason=None):
                     conn.rollback()
                     return False, "库存不足（含未支付预占），无法扣减"
         conn.commit()
+        _refresh_cache(sku_id)
         return True, (f"已补货 {delta} 件" if delta > 0 else f"已扣减 {-delta} 件")
     except Exception as e:
         conn.rollback()
@@ -315,6 +333,7 @@ def restock(sku_id, qty, reason=None):
         conn.commit()
         if not affected:
             return False, "SKU 库存行不存在，未回补"
+        _refresh_cache(sku_id)
         return True, f"已回补库存 {qty} 件"
     except Exception as e:
         conn.rollback()
@@ -352,7 +371,18 @@ def decorate_products(products):
     products = products or []
     if not products:
         return products
-    index = stock_rows([p.get("id") for p in products])
+    # 实时库存走独立缓存；缓存不可用时降级读数据库，功能不受影响。
+    from_cache = False
+    try:
+        from .async_config import settings as async_settings
+        from . import stock_cache
+        if async_settings()["enabled"] and stock_cache.available():
+            index = stock_cache.snapshot([p.get("id") for p in products])
+            from_cache = True
+        else:
+            index = stock_rows([p.get("id") for p in products])
+    except Exception:
+        index = stock_rows([p.get("id") for p in products])
     for p in products:
         pid = str(p.get("id") or "")
         rows = index.get(pid) or {}
@@ -361,7 +391,8 @@ def decorate_products(products):
             row = rows.get(d["sku_id"]) or {}
             stock = int(row.get("stock") or 0)
             locked = int(row.get("locked") or 0)
-            available = max(0, stock - locked)
+            available = (int(row.get("available") or 0) if from_cache
+                         else max(0, stock - locked))
             total += available
             skus.append({
                 "sku_id": d["sku_id"],

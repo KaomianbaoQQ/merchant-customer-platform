@@ -45,6 +45,19 @@
     "reserve_ttl_seconds": 900,
     "cleanup_interval_seconds": 30
   },
+  "async_orders": {
+    "_说明": "前台主链路异步下单：提交时只在独立 Redis 缓存里原子预占并入队，后台 Worker 落库；库存实时读缓存。fallback_to_sync=true 时缓存故障自动回退原同步链路。redis_url 留空则复用 distributed.redis_url，也可用 KB_ASYNC_ORDERS_REDIS_URL 覆盖。",
+    "enabled": true,
+    "redis_url": "",
+    "fallback_to_sync": true,
+    "in_process_worker": true,
+    "batch_size": 100,
+    "queue_poll_timeout_ms": 500,
+    "reserve_ttl": 900,
+    "cleanup_interval": 30,
+    "poll_interval_ms": 800,
+    "poll_timeout_ms": 30000
+  },
   "distributed": {
     "_说明": "分布式订单 POC。bypass_access_control=true 时该高频入口跳过 IP 判定/限流/审计，生产环境务必关闭。backend=redis 时队列走 Redis Streams（复用库存所在的 Redis，不需要 Kafka）；改成 kafka 才使用 kafka_brokers。redis_url/kafka_brokers 可用 KB_DIST_REDIS_URL、KB_DIST_KAFKA_BROKERS 覆盖。",
     "enabled": true,
