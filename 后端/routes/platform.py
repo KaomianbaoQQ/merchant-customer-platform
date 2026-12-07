@@ -86,7 +86,11 @@ def api_platform_login():
 
 @bp.post("/logout")
 def api_platform_logout():
-    revoke_token(_token_from_request())
+    token = _token_from_request()
+    revoke_token(token)
+    if token:
+        from .. import access_control
+        access_control.invalidate_identity_cache(token)
     return jsonify({"ok": True})
 
 @bp.get("/me")

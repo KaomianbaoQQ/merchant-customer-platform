@@ -62,12 +62,11 @@ _CLUSTER_MOD = None
 
 
 def _token_from_request():
+    """仅从请求头读取令牌，禁止 ?token= 出现在 URL 中以防日志/Referer 泄露。"""
     auth = request.headers.get("Authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return (request.headers.get("X-Platform-Token")
-            or request.args.get("token")
-            or "")
+    return (request.headers.get("X-Platform-Token") or "").strip()
 
 
 def _require_admin():

@@ -131,10 +131,13 @@ def api_login():
 
 @bp.post("/logout")
 def api_logout():
-    """退出登录：吊销当前顾客令牌。"""
+    """退出登录：吊销当前顾客令牌并立即清理身份缓存。"""
     auth = request.headers.get("Authorization") or ""
     if auth.lower().startswith("bearer "):
-        revoke_customer_token(auth[7:])
+        token = auth[7:].strip()
+        revoke_customer_token(token)
+        from .. import access_control
+        access_control.invalidate_identity_cache(token)
     return jsonify({"ok": True, "message": "已退出登录"})
 
 

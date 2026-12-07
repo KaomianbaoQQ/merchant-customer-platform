@@ -114,21 +114,18 @@ def api_orders():
         return jsonify({"ok": False, "error": "request_id 只能是 1-63 位字母、数字、下划线或连字符"}), 400
 
     if async_orders.settings()["enabled"]:
-        if stock_cache.available():
-            payload = {
-                "request_id": rid,
-                "user": {"id": str(user["id"]), "name": str(user.get("name") or ""),
-                         "role": "user"},
-                "items": items,
-                "lines": lines,
-                "address": address,
-                "phone": phone,
-                "receiver_name": receiver_name,
-            }
-            ok, msg, rid = async_orders.submit(payload)
-            if not ok:
-                code = 409 if "库存不足" in str(msg) else 503 if "失败" in str(msg) else 400
-                return jsonify({"ok": False, "error": msg, "request_id": rid}), code
+        payload = {
+            "request_id": rid,
+            "user": {"id": str(user["id"]), "name": str(user.get("name") or ""),
+                     "role": "user"},
+            "items": items,
+            "lines": lines,
+            "address": address,
+            "phone": phone,
+            "receiver_name": receiver_name,
+        }
+        ok, msg, rid = async_orders.submit(payload)
+        if ok:
             if isinstance(msg, dict):
                 return jsonify({"ok": True, **msg}), 202
             return jsonify({
@@ -139,6 +136,11 @@ def api_orders():
                 "poll_interval_ms": async_orders.settings()["poll_interval_ms"],
                 "message": "订单已预占，正在后台落库",
             }), 202
+        # 仅在 Redis/缓存不可用时按配置回退同步链路，省去每次下单前的额外 PING RTT
+        cache_down = ("库存缓存不可用" in str(msg)) or ("订单队列投递失败" in str(msg))
+        if not cache_down:
+            code = 409 if "库存不足" in str(msg) else 400
+            return jsonify({"ok": False, "error": msg, "request_id": rid}), code
         if not async_orders.settings()["fallback_to_sync"]:
             return jsonify({"ok": False, "error": "库存缓存不可用，订单暂不能提交"}), 503
         # 缓存不可用时回退原同步链路：宁可慢一点，也不能让顾客下不了单。
@@ -170,11 +172,17 @@ def api_orders():
 
 @bp.get("/orders/async/<request_id>")
 def api_async_order_status(request_id):
-    """异步下单落库状态：queued / processing / done / failed。"""
+    """异步下单落库状态：queued / processing / done / failed。仅订单归属人或管理员可查。"""
+    user = resolve_user(None)
+    if user is None:
+        return jsonify({"ok": False, "error": "请先登录"}), 401
     from 公共 import async_orders
     state = async_orders.get_status(request_id)
     if state is None:
         return jsonify({"ok": False, "error": "request_id 不存在或已过期"}), 404
+    owner_id = str(state.get("user_id") or "").strip()
+    if not user.get("is_admin") and owner_id != str(user.get("id") or "").strip():
+        return jsonify({"ok": False, "error": "无权查看该订单状态"}), 403
     return jsonify({"ok": True, **state})
 
 @bp.post("/orders/<order_id>/confirm")

@@ -17,7 +17,9 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
+import queue
 import threading
 import time
 from collections import defaultdict, deque
@@ -370,56 +372,143 @@ def ensure_audit_table():
 
 
 _AUDIT_WRITES = 0
-_AUDIT_PURGE_EVERY = 500       # 每 500 次留痕顺手清理一次，避免表无限增长
+_AUDIT_PURGE_EVERY = 5000      # 后台线程每写入 5000 条顺手分批清理一次，避免阻塞请求
 _AUDIT_KEEP_DAYS = 30
+_AUDIT_BATCH_SIZE = 50
+_AUDIT_FLUSH_INTERVAL = 0.5
+_AUDIT_QUEUE_MAX = 4096
+
+_AUDIT_QUEUE = queue.Queue(maxsize=_AUDIT_QUEUE_MAX)
+_AUDIT_THREAD = None
+_AUDIT_THREAD_LOCK = threading.Lock()
+_AUDIT_DROP_WARN_AT = 0.0
+
+_INSERT_AUDIT_SQL = (
+    "INSERT INTO `audit_log` "
+    "(`ts`,`actor_role`,`actor_id`,`actor_name`,`method`,`path`,"
+    " `query`,`body`,`status`,`ip`,`duration_ms`,`risk_note`) "
+    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+)
 
 
 def _purge_old_audit(cur):
-    """删除超过保留期的留痕；失败不影响主流程。"""
+    """分批删除超过保留期的留痕；失败不影响主流程。"""
     try:
         cur.execute(
-            "DELETE FROM `audit_log` WHERE `ts` < DATE_SUB(NOW(), INTERVAL %s DAY)",
+            "DELETE FROM `audit_log` WHERE `ts` < DATE_SUB(NOW(), INTERVAL %s DAY) LIMIT 2000",
             (_AUDIT_KEEP_DAYS,),
         )
     except Exception as e:
         print(f"[access] 历史留痕清理失败（不影响请求）：{e}")
 
 
-def write_audit(status):
+def _flush_audit_batch(batch):
+    """把一批留痕记录写入 MySQL；仅在后台线程或停机刷盘时调用。"""
     global _AUDIT_WRITES
+    if not batch:
+        return
+    conn = None
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.executemany(_INSERT_AUDIT_SQL, batch)
+            prev_bucket = _AUDIT_WRITES // _AUDIT_PURGE_EVERY
+            _AUDIT_WRITES += len(batch)
+            if _AUDIT_WRITES // _AUDIT_PURGE_EVERY > prev_bucket:
+                _purge_old_audit(cur)
+        conn.commit()
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        print(f"[access] 批量操作留痕写入失败（丢弃 {len(batch)} 条，不影响请求）：{e}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _audit_worker_loop():
+    while True:
+        batch = []
+        try:
+            first = _AUDIT_QUEUE.get(timeout=_AUDIT_FLUSH_INTERVAL)
+            batch.append(first)
+        except queue.Empty:
+            continue
+        while len(batch) < _AUDIT_BATCH_SIZE:
+            try:
+                batch.append(_AUDIT_QUEUE.get_nowait())
+            except queue.Empty:
+                break
+        _flush_audit_batch(batch)
+        for _ in batch:
+            _AUDIT_QUEUE.task_done()
+
+
+def _ensure_audit_worker():
+    global _AUDIT_THREAD
+    if _AUDIT_THREAD is not None and _AUDIT_THREAD.is_alive():
+        return
+    with _AUDIT_THREAD_LOCK:
+        if _AUDIT_THREAD is not None and _AUDIT_THREAD.is_alive():
+            return
+        t = threading.Thread(target=_audit_worker_loop, name="audit-log-writer", daemon=True)
+        t.start()
+        _AUDIT_THREAD = t
+
+
+def flush_audit():
+    """把队列中尚未落库的留痕立即刷入 MySQL（供停机钩子或测试调用）。"""
+    batch = []
+    while True:
+        try:
+            batch.append(_AUDIT_QUEUE.get_nowait())
+        except queue.Empty:
+            break
+    if batch:
+        _flush_audit_batch(batch)
+        for _ in batch:
+            _AUDIT_QUEUE.task_done()
+
+
+atexit.register(flush_audit)
+
+
+def write_audit(status):
+    """在请求线程中采集字段并入内存队列，由后台线程批量落库，不阻塞 HTTP 响应。"""
+    global _AUDIT_DROP_WARN_AT
     if not cfg("audit_enabled"):
         return
     identity = getattr(g, "access_identity", None)
     try:
-        conn = get_conn()
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO `audit_log` "
-                "(`ts`,`actor_role`,`actor_id`,`actor_name`,`method`,`path`,"
-                " `query`,`body`,`status`,`ip`,`duration_ms`,`risk_note`) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                (
-                    datetime.now(),
-                    identity["role"] if identity else "anonymous",
-                    identity["id"] if identity else None,
-                    (identity["name"] if identity else "")[:128] or _actor_hint() or None,
-                    request.method,
-                    request.path[:255],
-                    _digest(request.args.to_dict(), 500),
-                    _body_digest(),
-                    int(status),
-                    (client_ip() or "")[:64],
-                    int((time.time() - getattr(g, "access_started", time.time())) * 1000),
-                    (getattr(g, "ip_risk", "") or "")[:255] or None,
-                ),
-            )
-            _AUDIT_WRITES += 1
-            if _AUDIT_WRITES % _AUDIT_PURGE_EVERY == 0:
-                _purge_old_audit(cur)
-        conn.commit()
-        conn.close()
+        row = (
+            datetime.now(),
+            identity["role"] if identity else "anonymous",
+            identity["id"] if identity else None,
+            (identity["name"] if identity else "")[:128] or _actor_hint() or None,
+            request.method,
+            request.path[:255],
+            _digest(request.args.to_dict(), 500),
+            _body_digest(),
+            int(status),
+            (client_ip() or "")[:64],
+            int((time.time() - getattr(g, "access_started", time.time())) * 1000),
+            (getattr(g, "ip_risk", "") or "")[:255] or None,
+        )
+        _ensure_audit_worker()
+        _AUDIT_QUEUE.put_nowait(row)
+    except queue.Full:
+        now = time.time()
+        if now - _AUDIT_DROP_WARN_AT >= 10.0:
+            _AUDIT_DROP_WARN_AT = now
+            print(f"[access] 留痕队列已满（{_AUDIT_QUEUE_MAX}），丢弃新记录以保护主链路", flush=True)
     except Exception as e:
-        print(f"[access] 操作留痕写入失败（不影响请求）：{e}")
+        print(f"[access] 操作留痕采集失败（不影响请求）：{e}")
 
 
 def query_audit_logs(limit=200, role=None, actor_id=None, path=None):

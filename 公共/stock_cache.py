@@ -19,15 +19,26 @@ from .async_config import settings
 
 STOCK_PREFIX = "mc:stock:"
 RESV_PREFIX = "mc:resv:"
+RESV_EXP_KEY = "mc:resv:exp"
+PROD_SKUS_PREFIX = "mc:prod_skus:"
 SEEDED_KEY = "mc:seeded"
 
-# 检查全部 SKU 后才扣减，避免「部分预占」。返回 {0, 失败SKU, 剩余可售, 需要数量}
+# 检查全部 SKU 后才扣减，避免「部分预占」；同 request_id 并发重入直接返回 {2, ...} 防止重复扣减。
+# KEYS[1]=stockPrefix, KEYS[2]=rkey, KEYS[3]=expKey(ZSET)
+# ARGV[1]=now(秒时间戳), ARGV[2]=ttl(秒), ARGV[3]=rid, ARGV[4]=sku数量, ARGV[5..]=sku,qty交替
+# 返回: {1, '', 0, 0}=预占成功 | {2, '', 0, 0}=重复预占 | {0, 失败SKU, 剩余可售, 需要数量}=库存不足
 _RESERVE_LUA = """
 local stockPrefix = KEYS[1]
 local rkey = KEYS[2]
+local expKey = KEYS[3]
+if redis.call('EXISTS', rkey) == 1 then
+  return {2, '', 0, 0}
+end
+local now = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
-local count = tonumber(ARGV[3])
-local idx = 4
+local rid = ARGV[3]
+local count = tonumber(ARGV[4])
+local idx = 5
 for i=1,count do
   local sku = ARGV[idx]
   local qty = tonumber(ARGV[idx + 1])
@@ -41,8 +52,7 @@ for i=1,count do
     return {0, sku, avail, qty}
   end
 end
-idx = 4
-redis.call('DEL', rkey)
+idx = 5
 for i=1,count do
   local sku = ARGV[idx]
   local qty = tonumber(ARGV[idx + 1])
@@ -52,15 +62,20 @@ for i=1,count do
   redis.call('HINCRBY', key, 'locked', qty)
   redis.call('HSET', rkey, sku, qty)
 end
-redis.call('HSET', rkey, '__expires', tostring(os.time() + ttl))
+local expires = now + ttl
+redis.call('HSET', rkey, '__expires', tostring(expires))
+redis.call('ZADD', expKey, expires, rid)
 return {1, '', 0, 0}
 """
 
-# 释放 / 确认：释放把 locked 还回 available；确认把 locked 转为 sold
+# 释放 / 确认：释放把 locked 还回 available；确认把 locked 转为 sold；同步从过期 ZSET 移除
 _FINISH_LUA = """
 local stockPrefix = KEYS[1]
 local rkey = KEYS[2]
+local expKey = KEYS[3]
 local mode = ARGV[1]
+local rid = ARGV[2]
+redis.call('ZREM', expKey, rid)
 if redis.call('EXISTS', rkey) == 0 then
   return 0
 end
@@ -118,7 +133,8 @@ def available():
 
 
 def _pairs(lines):
-    out = []
+    """按 sku_id 聚合数量，防止同一 SKU 在明细中重复出现时绕过库存校验。"""
+    totals = {}
     for line in lines or []:
         sid = str(line.get("sku_id") or "").strip()
         try:
@@ -126,25 +142,37 @@ def _pairs(lines):
         except (TypeError, ValueError):
             qty = 0
         if sid and qty > 0:
-            out.extend([sid, str(qty)])
+            totals[sid] = totals.get(sid, 0) + qty
+    out = []
+    for sid, qty in totals.items():
+        out.extend([sid, str(qty)])
     return out
 
 
 def reserve(request_id, lines, ttl_seconds=None):
-    """原子预占一次结算的全部 SKU。返回 (是否成功, 提示)。"""
+    """原子预占一次结算的全部 SKU。返回 (是否成功, 提示)。
+
+    若同 request_id 并发重入且预占键已存在，返回 (True, "duplicate")。
+    """
     rid = str(request_id or "").strip()
     pairs = _pairs(lines)
     if not rid:
         return False, "缺少请求号"
     if not pairs:
         return False, "没有可预占的商品"
+    now = int(time.time())
     ttl = int(ttl_seconds or settings()["reserve_ttl"])
     try:
-        result = get_redis().eval(_RESERVE_LUA, 2, STOCK_PREFIX, RESV_PREFIX + rid,
-                                  str(rid), str(ttl), str(len(pairs) // 2), *pairs)
+        result = get_redis().eval(
+            _RESERVE_LUA, 3, STOCK_PREFIX, RESV_PREFIX + rid, RESV_EXP_KEY,
+            str(now), str(ttl), rid, str(len(pairs) // 2), *pairs,
+        )
     except Exception as exc:
         return False, f"库存缓存不可用：{exc}"
-    if int(result[0]) != 1:
+    code = int(result[0])
+    if code == 2:
+        return True, "duplicate"
+    if code != 1:
         return False, "SKU %s 库存不足：需要 %s 件，当前可售 %s 件" % (
             result[1], result[3], result[2])
     return True, "库存已预占"
@@ -156,7 +184,11 @@ def commit(request_id):
     if not rid:
         return 0
     try:
-        return int(get_redis().delete(RESV_PREFIX + rid) or 0)
+        pipe = get_redis().pipeline(transaction=False)
+        pipe.delete(RESV_PREFIX + rid)
+        pipe.zrem(RESV_EXP_KEY, rid)
+        res = pipe.execute()
+        return int(res[0] or 0)
     except Exception:
         return 0
 
@@ -176,8 +208,10 @@ def _finish(request_id, mode):
     if not rid:
         return 0
     try:
-        return int(get_redis().eval(_FINISH_LUA, 2, STOCK_PREFIX, RESV_PREFIX + rid,
-                                    mode) or 0)
+        return int(get_redis().eval(
+            _FINISH_LUA, 3, STOCK_PREFIX, RESV_PREFIX + rid, RESV_EXP_KEY,
+            mode, rid,
+        ) or 0)
     except Exception:
         return 0
 
@@ -240,12 +274,13 @@ def refresh_sku(sku_id):
     return _write_sku(sid, row)
 
 
-def _write_sku(sid, row):
+def _sku_payload(sid, row):
     stock = int(row.get("stock") or 0)
     locked = int(row.get("locked") or 0)
-    data = {
+    pid = str(row.get("product_id") or "")
+    return pid, {
         "sku_id": sid,
-        "product_id": str(row.get("product_id") or ""),
+        "product_id": pid,
         "sku_name": str(row.get("sku_name") or ""),
         "price": str(row.get("price") or 0),
         "stock": stock,
@@ -253,30 +288,51 @@ def _write_sku(sid, row):
         "sold": int(row.get("sold") or 0),
         "available": max(0, stock - locked),
     }
+
+
+def _write_sku(sid, row):
+    pid, data = _sku_payload(sid, row)
     try:
-        get_redis().hset(STOCK_PREFIX + sid, mapping=data)
+        pipe = get_redis().pipeline(transaction=False)
+        pipe.hset(STOCK_PREFIX + sid, mapping=data)
+        if pid:
+            pipe.sadd(PROD_SKUS_PREFIX + pid, sid)
+        pipe.execute()
         return True
     except Exception:
         return False
 
 
 def seed_from_mysql(force=False):
-    """把 cs.sku_stock 的可售量灌入缓存。返回 (是否成功, 提示, 数量)。"""
+    """把 cs.sku_stock 的可售量灌入缓存（使用 pipeline 批量写入并建立商品->SKU 索引）。"""
     try:
         from 公共 import inventory
         rows = inventory.stock_rows()
     except Exception as exc:
         return False, f"读取 MySQL 库存失败：{exc}", 0
     count = 0
-    for _pid, skus in rows.items():
-        for sid, row in skus.items():
-            if _write_sku(str(sid), row):
+    try:
+        r = get_redis()
+        pipe = r.pipeline(transaction=False)
+        pending = 0
+        for _pid, skus in rows.items():
+            for sid, row in skus.items():
+                sid_s = str(sid)
+                pid, data = _sku_payload(sid_s, row)
+                pipe.hset(STOCK_PREFIX + sid_s, mapping=data)
+                if pid:
+                    pipe.sadd(PROD_SKUS_PREFIX + pid, sid_s)
                 count += 1
-    if count:
-        try:
-            get_redis().set(SEEDED_KEY, str(int(time.time())))
-        except Exception:
-            pass
+                pending += 1
+                if pending >= 500:
+                    pipe.execute()
+                    pending = 0
+        if pending:
+            pipe.execute()
+        if count:
+            r.set(SEEDED_KEY, str(int(time.time())))
+    except Exception as exc:
+        return False, f"同步库存到缓存失败：{exc}", count
     return True, f"已同步 {count} 个 SKU 到独立库存缓存", count
 
 
@@ -291,22 +347,48 @@ def ensure_seeded():
         pass
 
 
+def _batch_hgetall(r, keys, chunk_size=500):
+    """按批通过 pipeline 读取多个 Hash，消除 N+1 往返开销。"""
+    results = []
+    for i in range(0, len(keys), chunk_size):
+        chunk = keys[i:i + chunk_size]
+        pipe = r.pipeline(transaction=False)
+        for k in chunk:
+            pipe.hgetall(k)
+        results.extend(zip(chunk, pipe.execute()))
+    return results
+
+
 def snapshot(product_ids=None):
     """批量读库存快照，结构与 公共.inventory.stock_rows() 一致。
 
-    缓存不可用时降级读数据库；这样缓存故障只影响性能，不影响功能。
+    传入 product_ids 时优先通过 mc:prod_skus:<pid> 索引精准批量读取；
+    全量读取或索引缺失时使用 scan + pipeline 批量拉取；缓存不可用时降级读数据库。
     """
     try:
         ensure_seeded()
         r = get_redis()
-        wanted = {str(x) for x in product_ids} if product_ids else None
+        wanted = [str(x) for x in product_ids if str(x)] if product_ids else None
+        keys = []
+        if wanted:
+            pipe = r.pipeline(transaction=False)
+            for pid in wanted:
+                pipe.smembers(PROD_SKUS_PREFIX + pid)
+            sku_sets = pipe.execute()
+            for sids in sku_sets:
+                for sid in sids or ():
+                    keys.append(STOCK_PREFIX + str(sid))
+        wanted_set = set(wanted) if wanted else None
+        if not keys:
+            # 全量查询，或老缓存尚未建立 mc:prod_skus:* 索引时的兼容回退
+            keys = list(r.scan_iter(match=STOCK_PREFIX + "*", count=500))
+
         out = {}
-        for key in r.scan_iter(match=STOCK_PREFIX + "*", count=500):
-            row = r.hgetall(key)
+        for key, row in _batch_hgetall(r, keys):
             if not row:
                 continue
             pid = str(row.get("product_id") or "")
-            if wanted is not None and pid not in wanted:
+            if wanted_set is not None and pid not in wanted_set:
                 continue
             sid = str(row.get("sku_id") or key[len(STOCK_PREFIX):])
             out.setdefault(pid, {})[sid] = {
@@ -328,7 +410,7 @@ def snapshot(product_ids=None):
 
 
 def release_expired():
-    """把超时未落库的预占放回可售。返回释放的预占数。"""
+    """把超时未落库的预占放回可售（按 ZSET 过期索引精准拉取）。返回释放的预占数。"""
     try:
         r = get_redis()
     except Exception:
@@ -336,19 +418,33 @@ def release_expired():
     count = 0
     released = {}
     now = int(time.time())
-    for key in r.scan_iter(match=RESV_PREFIX + "*", count=500):
+    while True:
         try:
-            row = r.hgetall(key)
-            expires = int(row.pop("__expires", 0) or 0)
-            if not row or expires > now:
-                continue
-            rid = key[len(RESV_PREFIX):]
-            # 只放行完全过期的预占；并发清理由 Lua 的 EXISTS 判断兜底
-            if _finish(rid, "release"):
-                count += 1
-                released[rid] = row
+            expired_rids = r.zrangebyscore(RESV_EXP_KEY, "-inf", now, start=0, num=200)
         except Exception:
-            continue
+            break
+        if not expired_rids:
+            break
+        keys = [RESV_PREFIX + str(rid) for rid in expired_rids]
+        rows = _batch_hgetall(r, keys, chunk_size=200)
+        for rid, (_k, row) in zip(expired_rids, rows):
+            rid_s = str(rid)
+            try:
+                if not row:
+                    # 预占 Hash 已被确认或释放，清理残留 ZSET 成员
+                    r.zrem(RESV_EXP_KEY, rid_s)
+                    continue
+                expires = int(row.pop("__expires", 0) or 0)
+                if expires > now:
+                    continue
+                # 并发清理由 Lua 的 EXISTS 判断兜底，同时原子从 ZSET 移除
+                if _finish(rid_s, "release"):
+                    count += 1
+                    released[rid_s] = row
+            except Exception:
+                continue
+        if len(expired_rids) < 200:
+            break
     # 缓存里的 locked 放回去了，MySQL 账面也要同步，否则预占会被永久锁住。
     if released:
         try:
