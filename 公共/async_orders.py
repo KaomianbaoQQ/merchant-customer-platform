@@ -118,14 +118,20 @@ def claim(rid, owner):
         raise RuntimeError(f"Redis 不可达，无法抢占订单：{exc}") from exc
 
 
+_RELEASE_CLAIM_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
 def release_claim(rid, owner):
+    """原子比较并释放抢占锁，避免 TTL 过期后误删其他 Worker 持有的锁。"""
     try:
         r = stock_cache.get_redis()
         key = CLAIM_PREFIX + str(rid)
-        if str(r.get(key) or "") != str(owner):
-            return False
-        r.delete(key)
-        return True
+        return bool(r.eval(_RELEASE_CLAIM_LUA, 1, key, str(owner)))
     except Exception:
         return False
 
@@ -185,6 +191,9 @@ def submit(payload):
     if not ok:
         set_status(rid, "failed", error=msg)
         return False, msg, rid
+    if msg == "duplicate":
+        state = get_status(rid) or {"status": "queued", "request_id": rid}
+        return True, {"duplicate": True, **state}, rid
 
     set_status(rid, "queued",
                user_id=str((payload.get("user") or {}).get("id") or ""),
